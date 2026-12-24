@@ -73,7 +73,7 @@ func TestRunHelp(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 	helpText := stderr.String()
-	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts"} {
+	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose"} {
 		if !strings.Contains(helpText, flagName) {
 			t.Errorf("help output missing %q:\n%s", flagName, helpText)
 		}
@@ -257,5 +257,198 @@ func TestRunPromptProviderErrorDoesNotLeakSecret(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
 		t.Errorf("output leaked GEMINI_API_KEY")
+	}
+}
+
+func TestRunPromptMultiTurnLoopWithLocalToolsAndVerbose(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "hello.txt"), []byte("hello from workspace\n"), 0o600); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	missingEnv := filepath.Join(workDir, "missing.env")
+	turn := 0
+	var seenToolNames []string
+
+	factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				turn++
+				if turn == 1 {
+					for _, td := range req.Tools {
+						seenToolNames = append(seenToolNames, td.Name)
+					}
+					return provider.Response{
+						Message: provider.Message{
+							Role: provider.RoleAssistant,
+							Parts: []provider.Part{
+								{Kind: provider.PartThought, Text: "First list workspace files."},
+								{
+									Kind: provider.PartToolCall,
+									ToolCall: &provider.ToolCall{
+										ID:   "call-1",
+										Name: "list_dir",
+										Args: map[string]any{"path": "."},
+									},
+								},
+							},
+						},
+						StopReason: provider.StopReasonToolCalls,
+					}, nil
+				}
+				if turn == 2 {
+					return provider.Response{
+						Message: provider.Message{
+							Role: provider.RoleAssistant,
+							Parts: []provider.Part{
+								{Kind: provider.PartThought, Text: "Now read hello.txt."},
+								{
+									Kind: provider.PartToolCall,
+									ToolCall: &provider.ToolCall{
+										ID:   "call-2",
+										Name: "read_file",
+										Args: map[string]any{"path": "hello.txt"},
+									},
+								},
+							},
+						},
+						StopReason: provider.StopReasonToolCalls,
+					}, nil
+				}
+
+				// Verify the read_file tool result reached the model.
+				lastMsg := req.Messages[len(req.Messages)-1]
+				if lastMsg.Role != provider.RoleTool || len(lastMsg.Parts) != 1 || lastMsg.Parts[0].ToolResult == nil {
+					t.Errorf("expected tool result message on turn 3, got %+v", lastMsg)
+				} else if got, _ := lastMsg.Parts[0].ToolResult.Content["content"].(string); got != "hello from workspace" {
+					t.Errorf("read_file content = %q, want %q", got, "hello from workspace")
+				}
+
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "Found hello.txt: hello from workspace"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--prompt", "Read hello.txt", "--verbose", "--show-thoughts"},
+		&stdout,
+		&stderr,
+		factory,
+	)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if strings.Join(seenToolNames, ",") != "read_file,list_dir,bash" {
+		t.Errorf("registered tools = %v, want [read_file list_dir bash]", seenToolNames)
+	}
+	if stdout.String() != "Found hello.txt: hello from workspace\n" {
+		t.Errorf("stdout = %q, want strictly final answer", stdout.String())
+	}
+
+	errOut := stderr.String()
+	for _, want := range []string{
+		"First list workspace files.",
+		"[step 1] tool_call list_dir",
+		"[step 1] tool_result list_dir (ok)",
+		"Now read hello.txt.",
+		"[step 2] tool_call read_file",
+		"[step 2] tool_result read_file (ok)",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr missing %q:\n%s", want, errOut)
+		}
+	}
+}
+
+func TestRunPromptNoToolsDisablesTools(t *testing.T) {
+	missingEnv := filepath.Join(t.TempDir(), "missing.env")
+	var gotTools []provider.ToolDefinition
+
+	factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				gotTools = req.Tools
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "plain reply"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--prompt", "hi", "--no-tools"},
+		&stdout,
+		&stderr,
+		factory,
+	)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if len(gotTools) != 0 {
+		t.Errorf("expected no tools with --no-tools, got %d", len(gotTools))
+	}
+	if stdout.String() != "plain reply\n" {
+		t.Errorf("stdout = %q, want %q", stdout.String(), "plain reply\n")
+	}
+}
+
+func TestRunPromptMaxStepsLimit(t *testing.T) {
+	missingEnv := filepath.Join(t.TempDir(), "missing.env")
+	turns := 0
+
+	factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				turns++
+				return provider.Response{
+					Message: provider.Message{
+						Role: provider.RoleAssistant,
+						Parts: []provider.Part{
+							{
+								Kind: provider.PartToolCall,
+								ToolCall: &provider.ToolCall{
+									ID:   "loop-call",
+									Name: "list_dir",
+									Args: map[string]any{"path": "."},
+								},
+							},
+						},
+					},
+					StopReason: provider.StopReasonToolCalls,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--prompt", "keep looping", "--max-steps", "2"},
+		&stdout,
+		&stderr,
+		factory,
+	)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if turns != 2 {
+		t.Errorf("turns = %d, want 2", turns)
+	}
+	if !strings.Contains(stderr.String(), "maximum step limit") {
+		t.Errorf("stderr = %q, want maximum step limit error", stderr.String())
 	}
 }

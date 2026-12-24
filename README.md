@@ -67,11 +67,14 @@ go run ./cmd/nano-harness --version
 # Show CLI flags
 go run ./cmd/nano-harness --help
 
-# Send a single-turn prompt to Gemini (requires GEMINI_API_KEY in env or .env)
-go run ./cmd/nano-harness --prompt "Reply with the single word: pong"
+# Send a prompt using the multi-turn agent loop with local tools (read_file, list_dir, bash)
+go run ./cmd/nano-harness --verbose --prompt "List the files in this repo and tell me the Go module name from go.mod"
 
-# Print model reasoning thoughts to stderr (if returned by the model)
-go run ./cmd/nano-harness --prompt "Explain Go interfaces in one sentence" --show-thoughts
+# Run a single-turn prompt without local tools
+go run ./cmd/nano-harness --no-tools --prompt "Reply with the single word: pong"
+
+# Limit agent loop steps and print model reasoning thoughts to stderr
+go run ./cmd/nano-harness --max-steps 5 --show-thoughts --prompt "Explain Go interfaces in one sentence"
 
 # Build local binary
 go build -o bin/nano-harness ./cmd/nano-harness
@@ -89,7 +92,7 @@ go test -race -v ./...
 
 - [x] Basic repository setup
 - [x] Choose tech stack & core design
-- [ ] Implement minimal agent loop + first tool
+- [x] Implement minimal agent loop + first tool
 - [ ] Add tracing / trajectory logging
 - [ ] Add evaluation harness & examples
 - [ ] Prepare for public open-source release

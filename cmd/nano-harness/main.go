@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,14 +14,20 @@ import (
 	"time"
 
 	"github.com/WillYii/nano-harness/internal/config"
+	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/provider/gemini"
+	"github.com/WillYii/nano-harness/internal/tool"
 )
+
+// Compile-time check that *tool.Registry satisfies loop.ToolExecutor without
+// introducing an import dependency from internal/tool to internal/loop.
+var _ loop.ToolExecutor = (*tool.Registry)(nil)
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
-const promptTimeout = 60 * time.Second
+const runTimeout = 3 * time.Minute
 
 type providerFactory func(ctx context.Context, cfg config.Config) (provider.Provider, error)
 
@@ -45,9 +52,12 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	showVersion := fs.Bool("version", false, "Print version information and exit")
 	envFile := fs.String("env-file", ".env", "Path to optional .env file")
-	prompt := fs.String("prompt", "", "Send a single-turn prompt to the configured model and print the reply")
+	prompt := fs.String("prompt", "", "Run the agent loop with the given prompt and print the final reply")
 	modelOverride := fs.String("model", "", "Optional model override for this invocation")
 	showThoughts := fs.Bool("show-thoughts", false, "Print model reasoning thoughts to stderr when present")
+	maxSteps := fs.Int("max-steps", loop.DefaultMaxSteps, "Maximum agent loop steps")
+	noTools := fs.Bool("no-tools", false, "Disable local tools for single-turn pure chat")
+	verbose := fs.Bool("verbose", false, "Print step and tool lifecycle events to stderr")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n\n")
@@ -68,6 +78,11 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 0
 	}
 
+	if *maxSteps <= 0 {
+		fmt.Fprintf(stderr, "error: --max-steps must be greater than 0\n")
+		return 2
+	}
+
 	cfg, err := config.Load(*envFile)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -86,7 +101,7 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	ctx, cancel := context.WithTimeout(sigCtx, promptTimeout)
+	ctx, cancel := context.WithTimeout(sigCtx, runTimeout)
 	defer cancel()
 
 	p, err := factory(ctx, cfg)
@@ -99,25 +114,61 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 1
 	}
 
-	resp, err := p.Generate(ctx, provider.Request{
+	var tools loop.ToolExecutor
+	if !*noTools {
+		reg, err := tool.DefaultLocalTools(cfg.WorkDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		tools = reg
+	}
+
+	onEvent := func(ev loop.Event) {
+		switch ev.Type {
+		case loop.EventModelResponse:
+			if *showThoughts && ev.Response != nil {
+				if thoughts := ev.Response.Message.Thoughts(); thoughts != "" {
+					fmt.Fprint(stderr, thoughts)
+					if !strings.HasSuffix(thoughts, "\n") {
+						fmt.Fprintln(stderr)
+					}
+				}
+			}
+		case loop.EventToolCallStart:
+			if *verbose && ev.ToolCall != nil {
+				fmt.Fprintf(stderr, "[step %d] tool_call %s %s\n", ev.Step, ev.ToolCall.Name, formatToolArgs(ev.ToolCall.Args))
+			}
+		case loop.EventToolCallResult:
+			if *verbose && ev.ToolResult != nil {
+				status := "ok"
+				if ev.ToolResult.IsError {
+					status = "error"
+				}
+				fmt.Fprintf(stderr, "[step %d] tool_result %s (%s)\n", ev.Step, ev.ToolResult.Name, status)
+			}
+		}
+	}
+
+	runner, err := loop.New(p, tools, loop.Options{
 		Model:    strings.TrimSpace(*modelOverride),
-		Messages: []provider.Message{provider.NewTextMessage(provider.RoleUser, *prompt)},
+		MaxSteps: *maxSteps,
+		OnEvent:  onEvent,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	if *showThoughts {
-		if thoughts := resp.Message.Thoughts(); thoughts != "" {
-			fmt.Fprint(stderr, thoughts)
-			if !strings.HasSuffix(thoughts, "\n") {
-				fmt.Fprintln(stderr)
-			}
-		}
+	res, err := runner.Run(ctx, []provider.Message{
+		provider.NewTextMessage(provider.RoleUser, *prompt),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
 
-	if text := resp.Message.Text(); text != "" {
+	if text := res.FinalMessage.Text(); text != "" {
 		fmt.Fprint(stdout, text)
 		if !strings.HasSuffix(text, "\n") {
 			fmt.Fprintln(stdout)
@@ -125,4 +176,15 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	}
 
 	return 0
+}
+
+func formatToolArgs(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Sprintf("%v", args)
+	}
+	return string(b)
 }

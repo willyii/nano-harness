@@ -1,6 +1,6 @@
 # RFC-0004: Tool Runtime, Local Tools & CLI Loop Integration
 
-- **Status**: Draft
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-24
 - **Updated**: 2026-12-24
@@ -149,24 +149,32 @@ func DefaultLocalTools(workDir string) (*Registry, error)
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits 0 with no warnings.
-- [ ] `go test -race -count=1 -v ./...` passes completely offline, covering:
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits 0 with no warnings.
+- [x] `go test -race -count=1 -v ./...` passes completely offline, covering:
   - `Registry` registration errors, deterministic definition ordering, unknown tool handling, and panic recovery,
   - `read_file` (offset/limit, truncation, directory rejection, `../` and symlink escape rejection),
   - `list_dir` (sorted entries, entry cap truncation, path escape rejection),
   - `bash` (stdout/stderr capture, non-zero exit code, timeout + subprocess cleanup, output truncation, `GEMINI_API_KEY` stripped from child env),
   - `cmd/nano-harness` multi-turn mock loop run (`--prompt`, `--verbose`, `--no-tools`, `--max-steps`, `--show-thoughts`).
-- [ ] Dependency boundary check: `go list -f '{{.Imports}}' ./internal/tool` confirms zero `internal/loop` and zero `google.golang.org/genai` imports.
-- [ ] *(Live end-to-end verification with `GEMINI_API_KEY`)*: `go run ./cmd/nano-harness --verbose --prompt "List the files in this repo and tell me the Go module name from go.mod"` triggers `list_dir` / `read_file` tool calls and prints `github.com/WillYii/nano-harness`.
-- [ ] `git status` confirms no secrets or `.env` files are tracked.
+- [x] Dependency boundary check: `go list -f '{{.Imports}}' ./internal/tool` confirms zero `internal/loop` and zero `google.golang.org/genai` imports.
+- [x] *(Live end-to-end verification with `GEMINI_API_KEY`)*: `go run ./cmd/nano-harness --verbose --prompt "List the files in this repo and tell me the Go module name from go.mod"` triggers `list_dir` / `read_file` tool calls and prints `github.com/WillYii/nano-harness`.
+- [x] `git status` confirms no secrets or `.env` files are tracked.
 
 ## 8. Open Questions
 
-- [ ] Confirm keeping v0 local tools read-only for filesystem (`read_file`, `list_dir`) plus `bash` (deferring `write_file`/`edit_file` until we design permission/approval hooks).
-- [ ] Confirm stripping `GEMINI_API_KEY` from `bash` child process environment to prevent accidental key leakage into model context.
-- [ ] Confirm making `--prompt` run the full agent loop with local tools enabled by default (with `--no-tools` to opt out, and `--verbose` to inspect tool calls on `stderr`).
+- [x] Confirm keeping v0 local tools read-only for filesystem (`read_file`, `list_dir`) plus `bash` (deferring `write_file`/`edit_file` until we design permission/approval hooks).
+- [x] Confirm stripping `GEMINI_API_KEY` from `bash` child process environment to prevent accidental key leakage into model context.
+- [x] Confirm making `--prompt` run the full agent loop with local tools enabled by default (with `--no-tools` to opt out, and `--verbose` to inspect tool calls on `stderr`).
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Files added**:
+  - `internal/tool/tool.go`: `Tool` interface, immutable `Registry` (`NewRegistry`, `Definitions`, `Execute` with unknown-tool handling, `defer recover()` panic recovery, and structured error preservation), `DefaultLocalTools`, symlink-aware workspace path confinement (`ErrPathEscapesWorkspace`), UTF-8-safe byte truncation, and JSON numeric argument decoding.
+  - `internal/tool/read_file.go`, `internal/tool/list_dir.go`, `internal/tool/bash.go`: Built-in local tools (`32 KiB` read cap, `200` entry cap, `16 KiB` per-stream bash cap, `Setpgid: true` + `-pid` cleanup on timeout/cancel, and explicit `GEMINI_API_KEY` stripping from `bash` child env).
+  - `internal/tool/tool_test.go`, `internal/tool/local_test.go`: Offline unit and `-race` tests covering all guardrails and edge cases.
+- **Files modified**:
+  - `cmd/nano-harness/main.go` & `cmd/nano-harness/main_test.go`: Wired `loop.Runner` + `tool.DefaultLocalTools(cfg.WorkDir)` with compile-time assertion `var _ loop.ToolExecutor = (*tool.Registry)(nil)`, added `--max-steps`, `--no-tools`, and `--verbose`, and expanded offline multi-turn loop tests.
+  - `README.md`: Added multi-turn CLI examples and checked off the minimal agent loop + first tool roadmap item.
+- **Verification**: All offline checks (`gofmt`, `go vet`, `go test -race -count=1 -v ./...`, `go list` dependency boundary, `git status`) and the live Gemini end-to-end check (`list_dir` -> `read_file` -> `github.com/WillYii/nano-harness`) passed.
+- **Follow-up ideas**: Trajectory tracing/JSONL logging, write/edit tools with permission/approval hooks, or progressive-disclosure `internal/skill` loading.
