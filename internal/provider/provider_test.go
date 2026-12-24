@@ -1,8 +1,12 @@
 package provider
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -198,5 +202,130 @@ func TestRequestValidate(t *testing.T) {
 				t.Fatalf("Validate() error = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestJSONRoundTrip(t *testing.T) {
+	temp := float32(0.25)
+	sig := []byte{0xde, 0xad, 0xbe, 0xef}
+
+	req := Request{
+		Model:        "gemini-2.5-flash",
+		SystemPrompt: "You are a concise assistant.",
+		Messages: []Message{
+			NewTextMessage(RoleUser, "List files"),
+			{
+				Role: RoleAssistant,
+				Parts: []Part{
+					{
+						Kind:             PartThought,
+						Text:             "Checking directory contents.",
+						ThoughtSignature: sig,
+					},
+					{
+						Kind: PartToolCall,
+						ToolCall: &ToolCall{
+							ID:   "call-1",
+							Name: "list_dir",
+							Args: map[string]any{"path": "."},
+						},
+						ThoughtSignature: sig,
+					},
+				},
+			},
+			NewToolResultMessage(ToolResult{
+				CallID:  "call-1",
+				Name:    "list_dir",
+				Content: map[string]any{"entries": []any{"go.mod", "README.md"}},
+				IsError: false,
+			}),
+		},
+		Tools: []ToolDefinition{
+			{
+				Name:        "list_dir",
+				Description: "Lists directory entries",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+		Temperature: &temp,
+		MaxTokens:   1024,
+	}
+
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("json.Marshal(Request): %v", err)
+	}
+	reqJSON := string(reqBytes)
+	wantSigB64 := base64.StdEncoding.EncodeToString(sig)
+	for _, snippet := range []string{
+		`"system_prompt":`,
+		`"thought_signature":"` + wantSigB64 + `"`,
+		`"tool_call":`,
+		`"tool_result":`,
+		`"call_id":"call-1"`,
+		`"max_tokens":1024`,
+	} {
+		if !strings.Contains(reqJSON, snippet) {
+			t.Errorf("marshaled Request missing %s:\n%s", snippet, reqJSON)
+		}
+	}
+
+	var gotReq Request
+	if err := json.Unmarshal(reqBytes, &gotReq); err != nil {
+		t.Fatalf("json.Unmarshal(Request): %v", err)
+	}
+	if !reflect.DeepEqual(gotReq, req) {
+		t.Fatalf("Request round-trip mismatch:\ngot:  %+v\nwant: %+v", gotReq, req)
+	}
+	if !bytes.Equal(gotReq.Messages[1].Parts[0].ThoughtSignature, sig) {
+		t.Fatalf("ThoughtSignature mismatch: got %x, want %x", gotReq.Messages[1].Parts[0].ThoughtSignature, sig)
+	}
+
+	resp := Response{
+		Message: Message{
+			Role: RoleAssistant,
+			Parts: []Part{
+				{Kind: PartThought, Text: "Done listing.", ThoughtSignature: sig},
+				{Kind: PartText, Text: "Found go.mod and README.md."},
+			},
+		},
+		StopReason: StopReasonEndTurn,
+		Usage: Usage{
+			InputTokens:   120,
+			OutputTokens:  25,
+			ThoughtTokens: 15,
+			TotalTokens:   160,
+		},
+		Model: "gemini-2.5-flash",
+	}
+
+	respBytes, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("json.Marshal(Response): %v", err)
+	}
+	respJSON := string(respBytes)
+	for _, snippet := range []string{
+		`"stop_reason":"end_turn"`,
+		`"input_tokens":120`,
+		`"output_tokens":25`,
+		`"thought_tokens":15`,
+		`"total_tokens":160`,
+	} {
+		if !strings.Contains(respJSON, snippet) {
+			t.Errorf("marshaled Response missing %s:\n%s", snippet, respJSON)
+		}
+	}
+
+	var gotResp Response
+	if err := json.Unmarshal(respBytes, &gotResp); err != nil {
+		t.Fatalf("json.Unmarshal(Response): %v", err)
+	}
+	if !reflect.DeepEqual(gotResp, resp) {
+		t.Fatalf("Response round-trip mismatch:\ngot:  %+v\nwant: %+v", gotResp, resp)
 	}
 }

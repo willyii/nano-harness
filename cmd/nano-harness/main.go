@@ -18,6 +18,7 @@ import (
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/provider/gemini"
 	"github.com/WillYii/nano-harness/internal/tool"
+	"github.com/WillYii/nano-harness/internal/trace"
 )
 
 // Compile-time check that *tool.Registry satisfies loop.ToolExecutor without
@@ -58,6 +59,7 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	maxSteps := fs.Int("max-steps", loop.DefaultMaxSteps, "Maximum agent loop steps")
 	noTools := fs.Bool("no-tools", false, "Disable local tools for single-turn pure chat")
 	verbose := fs.Bool("verbose", false, "Print step and tool lifecycle events to stderr")
+	tracePath := fs.String("trace", "", "Append structured JSONL trajectory events to the given file path")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n\n")
@@ -124,7 +126,21 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		tools = reg
 	}
 
+	var traceWriter *trace.Writer
+	if p := strings.TrimSpace(*tracePath); p != "" {
+		tw, err := trace.OpenFile(p, "")
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		traceWriter = tw
+		defer func() { _ = traceWriter.Close() }()
+	}
+
 	onEvent := func(ev loop.Event) {
+		if traceWriter != nil {
+			traceWriter.Record(ev)
+		}
 		switch ev.Type {
 		case loop.EventModelResponse:
 			if *showThoughts && ev.Response != nil {
@@ -160,11 +176,26 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 1
 	}
 
-	res, err := runner.Run(ctx, []provider.Message{
+	res, runErr := runner.Run(ctx, []provider.Message{
 		provider.NewTextMessage(provider.RoleUser, *prompt),
 	})
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+
+	var traceErr error
+	if traceWriter != nil {
+		traceErr = traceWriter.Err()
+		if closeErr := traceWriter.Close(); closeErr != nil && traceErr == nil {
+			traceErr = closeErr
+		}
+		if traceErr != nil {
+			fmt.Fprintf(stderr, "error: trace: %v\n", traceErr)
+		}
+	}
+
+	if runErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", runErr)
+		return 1
+	}
+	if traceErr != nil {
 		return 1
 	}
 

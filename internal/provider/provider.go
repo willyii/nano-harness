@@ -42,49 +42,49 @@ const (
 
 // Part is an ordered content element within a Message.
 type Part struct {
-	Kind             PartKind
-	Text             string      // populated for PartText and PartThought
-	ToolCall         *ToolCall   // populated for PartToolCall
-	ToolResult       *ToolResult // populated for PartToolResult
-	ThoughtSignature []byte      // opaque vendor reasoning signature; echoed back verbatim on multi-turn calls
+	Kind             PartKind    `json:"kind"`
+	Text             string      `json:"text,omitempty"`              // populated for PartText and PartThought
+	ToolCall         *ToolCall   `json:"tool_call,omitempty"`         // populated for PartToolCall
+	ToolResult       *ToolResult `json:"tool_result,omitempty"`       // populated for PartToolResult
+	ThoughtSignature []byte      `json:"thought_signature,omitempty"` // opaque vendor reasoning signature; echoed back verbatim on multi-turn calls
 }
 
 // ToolCall represents a model request to invoke a named tool.
 type ToolCall struct {
-	ID   string
-	Name string
-	Args map[string]any
+	ID   string         `json:"id,omitempty"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args,omitempty"`
 }
 
 // ToolResult represents the structured output returned from a tool invocation.
 type ToolResult struct {
-	CallID  string
-	Name    string
-	Content map[string]any // structured tool output payload
-	IsError bool
+	CallID  string         `json:"call_id,omitempty"`
+	Name    string         `json:"name"`
+	Content map[string]any `json:"content,omitempty"` // structured tool output payload
+	IsError bool           `json:"is_error,omitempty"`
 }
 
 // Message is a single turn entry containing ordered content parts.
 type Message struct {
-	Role  Role
-	Parts []Part
+	Role  Role   `json:"role"`
+	Parts []Part `json:"parts"`
 }
 
 // ToolDefinition describes a callable tool using standard JSON Schema.
 type ToolDefinition struct {
-	Name        string
-	Description string
-	Parameters  map[string]any // JSON Schema object (e.g., {"type": "object", "properties": ...})
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"` // JSON Schema object (e.g., {"type": "object", "properties": ...})
 }
 
 // Request specifies inputs for a single model generation turn.
 type Request struct {
-	Model        string // optional override; falls back to provider default model
-	SystemPrompt string
-	Messages     []Message
-	Tools        []ToolDefinition
-	Temperature  *float32
-	MaxTokens    int32
+	Model        string           `json:"model,omitempty"` // optional override; falls back to provider default model
+	SystemPrompt string           `json:"system_prompt,omitempty"`
+	Messages     []Message        `json:"messages"`
+	Tools        []ToolDefinition `json:"tools,omitempty"`
+	Temperature  *float32         `json:"temperature,omitempty"`
+	MaxTokens    int32            `json:"max_tokens,omitempty"`
 }
 
 // StopReason describes why model generation stopped.
@@ -100,18 +100,18 @@ const (
 
 // Usage records token counts reported by the model provider.
 type Usage struct {
-	InputTokens   int32
-	OutputTokens  int32
-	ThoughtTokens int32
-	TotalTokens   int32
+	InputTokens   int32 `json:"input_tokens,omitempty"`
+	OutputTokens  int32 `json:"output_tokens,omitempty"`
+	ThoughtTokens int32 `json:"thought_tokens,omitempty"`
+	TotalTokens   int32 `json:"total_tokens,omitempty"`
 }
 
 // Response is the vendor-neutral output of a single model generation turn.
 type Response struct {
-	Message    Message
-	StopReason StopReason
-	Usage      Usage
-	Model      string
+	Message    Message    `json:"message"`
+	StopReason StopReason `json:"stop_reason"`
+	Usage      Usage      `json:"usage"`
+	Model      string     `json:"model,omitempty"`
 }
 
 // NewTextMessage creates a Message containing a single PartText part.

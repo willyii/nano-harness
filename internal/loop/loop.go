@@ -139,6 +139,13 @@ func (r *Runner) Run(ctx context.Context, history []provider.Message) (Result, e
 		})
 
 		req := r.buildRequest(messages)
+		reqCopy := cloneRequest(req)
+		emit(Event{
+			Type:    EventModelRequest,
+			Step:    step,
+			Request: &reqCopy,
+		})
+
 		resp, err := r.provider.Generate(ctx, req)
 		if err != nil {
 			reason := stopReasonForError(ctx, err)
@@ -350,6 +357,36 @@ func clonePart(p provider.Part) provider.Part {
 	if p.ToolResult != nil {
 		tr := cloneToolResult(*p.ToolResult)
 		out.ToolResult = &tr
+	}
+	return out
+}
+
+func cloneRequest(req provider.Request) provider.Request {
+	out := provider.Request{
+		Model:        req.Model,
+		SystemPrompt: req.SystemPrompt,
+		Messages:     cloneMessages(req.Messages),
+		Tools:        cloneToolDefinitions(req.Tools),
+		MaxTokens:    req.MaxTokens,
+	}
+	if req.Temperature != nil {
+		temp := *req.Temperature
+		out.Temperature = &temp
+	}
+	return out
+}
+
+func cloneToolDefinitions(defs []provider.ToolDefinition) []provider.ToolDefinition {
+	if defs == nil {
+		return nil
+	}
+	out := make([]provider.ToolDefinition, len(defs))
+	for i, d := range defs {
+		out[i] = provider.ToolDefinition{
+			Name:        d.Name,
+			Description: d.Description,
+			Parameters:  cloneMap(d.Parameters),
+		}
 	}
 	return out
 }

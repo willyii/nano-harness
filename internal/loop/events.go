@@ -12,6 +12,7 @@ type EventType string
 const (
 	EventRunStarted     EventType = "run_started"
 	EventTurnStarted    EventType = "turn_started"
+	EventModelRequest   EventType = "model_request"
 	EventModelResponse  EventType = "model_response"
 	EventToolCallStart  EventType = "tool_call_start"
 	EventToolCallResult EventType = "tool_call_result"
@@ -23,6 +24,7 @@ type Event struct {
 	Type       EventType
 	Step       int
 	Timestamp  time.Time
+	Request    *provider.Request    // set for EventModelRequest (cloned snapshot sent to Provider.Generate)
 	Response   *provider.Response   // set for EventModelResponse
 	ToolCall   *provider.ToolCall   // set for EventToolCallStart
 	ToolResult *provider.ToolResult // set for EventToolCallResult

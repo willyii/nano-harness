@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/WillYii/nano-harness/internal/config"
+	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
+	"github.com/WillYii/nano-harness/internal/trace"
 )
 
 type fakeProvider struct {
@@ -73,7 +77,7 @@ func TestRunHelp(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 	helpText := stderr.String()
-	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose"} {
+	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose", "-trace"} {
 		if !strings.Contains(helpText, flagName) {
 			t.Errorf("help output missing %q:\n%s", flagName, helpText)
 		}
@@ -450,5 +454,176 @@ func TestRunPromptMaxStepsLimit(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "maximum step limit") {
 		t.Errorf("stderr = %q, want maximum step limit error", stderr.String())
+	}
+}
+
+func readTraceRecords(t *testing.T, path string) []trace.Record {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read trace file %q: %v", path, err)
+	}
+	var records []trace.Record
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec trace.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal trace line %q: %v", line, err)
+		}
+		records = append(records, rec)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan trace file: %v", err)
+	}
+	return records
+}
+
+func TestRunPromptTraceWithVerboseShowThoughtsAndAppend(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "note.txt"), []byte("hello trace\n"), 0o600); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	missingEnv := filepath.Join(workDir, "missing.env")
+	tracePath := filepath.Join(workDir, "traces", "conv-001.jsonl")
+
+	// Run 1: multi-turn with tool call + thoughts + verbose + trace.
+	turn := 0
+	factory1 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				turn++
+				if turn == 1 {
+					return provider.Response{
+						Message: provider.Message{
+							Role: provider.RoleAssistant,
+							Parts: []provider.Part{
+								{Kind: provider.PartThought, Text: "Reading note.txt."},
+								{
+									Kind: provider.PartToolCall,
+									ToolCall: &provider.ToolCall{
+										ID:   "call-1",
+										Name: "read_file",
+										Args: map[string]any{"path": "note.txt"},
+									},
+								},
+							},
+						},
+						StopReason: provider.StopReasonToolCalls,
+					}, nil
+				}
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "note says: hello trace"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout1, stderr1 bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--prompt", "Read note.txt", "--verbose", "--show-thoughts", "--trace", tracePath},
+		&stdout1,
+		&stderr1,
+		factory1,
+	)
+	if code != 0 {
+		t.Fatalf("run 1 exit code = %d, want 0 (stderr: %s)", code, stderr1.String())
+	}
+	if stdout1.String() != "note says: hello trace\n" {
+		t.Errorf("run 1 stdout = %q, want %q", stdout1.String(), "note says: hello trace\n")
+	}
+	if !strings.Contains(stderr1.String(), "Reading note.txt.") || !strings.Contains(stderr1.String(), "[step 1] tool_call read_file") {
+		t.Errorf("run 1 stderr missing expected verbose/thought output:\n%s", stderr1.String())
+	}
+
+	run1Records := readTraceRecords(t, tracePath)
+	wantRun1Types := []loop.EventType{
+		loop.EventRunStarted,
+		loop.EventTurnStarted,
+		loop.EventModelRequest,
+		loop.EventModelResponse,
+		loop.EventToolCallStart,
+		loop.EventToolCallResult,
+		loop.EventTurnStarted,
+		loop.EventModelRequest,
+		loop.EventModelResponse,
+		loop.EventRunCompleted,
+	}
+	if len(run1Records) != len(wantRun1Types) {
+		t.Fatalf("run 1 trace records = %d, want %d", len(run1Records), len(wantRun1Types))
+	}
+	run1ID := run1Records[0].RunID
+	if len(run1ID) != 16 {
+		t.Fatalf("run 1 run_id = %q, want 16-char hex", run1ID)
+	}
+	for i, wantType := range wantRun1Types {
+		if run1Records[i].Type != wantType {
+			t.Errorf("run 1 record[%d].Type = %q, want %q", i, run1Records[i].Type, wantType)
+		}
+		if run1Records[i].RunID != run1ID {
+			t.Errorf("run 1 record[%d].RunID = %q, want %q", i, run1Records[i].RunID, run1ID)
+		}
+		if run1Records[i].Seq != i+1 {
+			t.Errorf("run 1 record[%d].Seq = %d, want %d", i, run1Records[i].Seq, i+1)
+		}
+		if run1Records[i].SchemaVersion != trace.SchemaVersion {
+			t.Errorf("run 1 record[%d].SchemaVersion = %d, want %d", i, run1Records[i].SchemaVersion, trace.SchemaVersion)
+		}
+	}
+	if run1Records[2].Request == nil || len(run1Records[2].Request.Messages) != 1 || run1Records[2].Request.Messages[0].Text() != "Read note.txt" {
+		t.Errorf("run 1 step 1 model_request = %+v, want initial user prompt", run1Records[2].Request)
+	}
+	if run1Records[7].Request == nil || len(run1Records[7].Request.Messages) != 3 {
+		t.Errorf("run 1 step 2 model_request = %+v, want 3 messages", run1Records[7].Request)
+	}
+
+	// Run 2: second invocation appends to the same conversation trace file with a new run_id.
+	factory2 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "second reply"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout2, stderr2 bytes.Buffer
+	code = runWithFactory(
+		[]string{"--env-file", missingEnv, "--prompt", "Follow up", "--no-tools", "--trace", tracePath},
+		&stdout2,
+		&stderr2,
+		factory2,
+	)
+	if code != 0 {
+		t.Fatalf("run 2 exit code = %d, want 0 (stderr: %s)", code, stderr2.String())
+	}
+
+	allRecords := readTraceRecords(t, tracePath)
+	// Run 1 had 10 records; Run 2 (single turn) has 5 records.
+	if len(allRecords) != 15 {
+		t.Fatalf("total appended records = %d, want 15", len(allRecords))
+	}
+	run2ID := allRecords[10].RunID
+	if run2ID == "" || run2ID == run1ID {
+		t.Fatalf("run 2 run_id = %q, want distinct from run 1 (%q)", run2ID, run1ID)
+	}
+	if allRecords[10].Seq != 1 || allRecords[14].Seq != 5 {
+		t.Errorf("run 2 seq range = [%d..%d], want [1..5]", allRecords[10].Seq, allRecords[14].Seq)
 	}
 }

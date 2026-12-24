@@ -2,7 +2,7 @@
 
 > A minimal, hackable AI agent harness built from scratch.
 
-> **Status:** Early development (private WIP). Architecture, tech stack, and core modules are actively being designed.
+> **Status:** v0.1 MVP (active development). Core agent loop, Gemini provider, local tools, and JSONL trajectory tracing are implemented; RFC-driven iteration is ongoing.
 
 ## Overview
 
@@ -18,6 +18,7 @@ flowchart LR
     ToolExec["loop.ToolExecutor\n(Consumer Interface)"]
     ToolReg["internal/tool\nLocal Tools (RFC-0004)"]
     Observer["EventHandler\n(OnEvent Stream)"]
+    Trace["internal/trace\nJSONL Tracer (RFC-0005)"]
 
     Caller -->|"Run(ctx, history)"| Runner
     Runner -->|"Generate(ctx, req)"| Provider
@@ -25,17 +26,19 @@ flowchart LR
     ToolReg -.->|"implements implicitly"| ToolExec
     Runner -->|"Lifecycle Events"| Observer
     Observer -.->|"renders / streams"| Caller
+    Observer -.->|"records trajectory"| Trace
 ```
 
-*(See [RFC-0003](./rfcs/0003-core-agent-loop.md) for the full agent loop state machine and design details.)*
+*(See [RFC-0003](./rfcs/0003-core-agent-loop.md) for the full agent loop state machine and [rfcs/](./rfcs/README.md) for all design docs.)*
 
-## Planned Building Blocks
+## Building Blocks
 
-- **Agent Loop**: Turn orchestration, stop conditions, retries, and streaming.
-- **Tool Runtime**: Tool schema definitions, structured execution, validation, and safety boundaries.
-- **Context & Memory**: Prompt assembly, conversation state, compaction, and working memory.
-- **Observability**: Lightweight tracing, logging, and replay of agent trajectories.
-- **Evaluation**: Reproducible harnesses for testing agent behavior on sample tasks.
+- **Model Provider (`internal/provider`)** *(Implemented — RFC-0002)*: Vendor-neutral `Provider` interface and Gemini adapter with lossless multi-turn thought signatures.
+- **Agent Loop (`internal/loop`)** *(Implemented — RFC-0003)*: Stateless, concurrency-safe multi-turn `Runner` with deterministic stop conditions and structured lifecycle events.
+- **Tool Runtime (`internal/tool`)** *(Implemented — RFC-0004)*: `Tool` registry and workspace-confined local tools (`read_file`, `list_dir`, `bash`) wired into the CLI.
+- **Observability (`internal/trace`)** *(Implemented — RFC-0005)*: Zero-dependency, append-friendly JSONL trajectory tracing (`--trace`) capturing full requests, responses, and tool calls.
+- **Context, Sessions & Memory** *(Planned — RFC-0006)*: Conversation session persistence, resuming prior conversations, and context compaction.
+- **Evaluation** *(Planned)*: Reproducible harnesses for replaying and evaluating agent trajectories.
 
 ## Development Workflow
 
@@ -76,6 +79,10 @@ go run ./cmd/nano-harness --no-tools --prompt "Reply with the single word: pong"
 # Limit agent loop steps and print model reasoning thoughts to stderr
 go run ./cmd/nano-harness --max-steps 5 --show-thoughts --prompt "Explain Go interfaces in one sentence"
 
+# Record a full JSONL trajectory (append-friendly per conversation) and inspect the exact prompt sent on step 1
+go run ./cmd/nano-harness --trace traces/conv-001.jsonl --verbose --prompt "List the files in this repo"
+jq 'select(.type == "model_request" and .step == 1) | .request' traces/conv-001.jsonl
+
 # Build local binary
 go build -o bin/nano-harness ./cmd/nano-harness
 ```
@@ -93,9 +100,10 @@ go test -race -v ./...
 - [x] Basic repository setup
 - [x] Choose tech stack & core design
 - [x] Implement minimal agent loop + first tool
-- [ ] Add tracing / trajectory logging
+- [x] Add tracing / trajectory logging
+- [x] Prepare for public open-source release
+- [ ] Add conversation sessions & resume (`RFC-0006`)
 - [ ] Add evaluation harness & examples
-- [ ] Prepare for public open-source release
 
 ## License
 

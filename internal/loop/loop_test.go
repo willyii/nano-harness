@@ -226,10 +226,17 @@ func TestSingleTurnCompletionStopReasons(t *testing.T) {
 			wantEvents := []loop.EventType{
 				loop.EventRunStarted,
 				loop.EventTurnStarted,
+				loop.EventModelRequest,
 				loop.EventModelResponse,
 				loop.EventRunCompleted,
 			}
 			assertEventSequence(t, events, wantEvents)
+			if events[2].Request == nil {
+				t.Fatalf("expected non-nil Request on EventModelRequest")
+			}
+			if events[2].Request.Model != "test-model" || events[2].Request.SystemPrompt != "be helpful" || events[2].Request.MaxTokens != 512 {
+				t.Fatalf("unexpected EventModelRequest payload: %+v", events[2].Request)
+			}
 			if events[len(events)-1].StopReason != tc.wantReason {
 				t.Fatalf("expected completed event stop reason %q, got %q", tc.wantReason, events[len(events)-1].StopReason)
 			}
@@ -345,19 +352,27 @@ func TestMultiTurnThoughtSignatureAndUsageSum(t *testing.T) {
 	wantEvents := []loop.EventType{
 		loop.EventRunStarted,
 		loop.EventTurnStarted,
+		loop.EventModelRequest,
 		loop.EventModelResponse,
 		loop.EventToolCallStart,
 		loop.EventToolCallResult,
 		loop.EventTurnStarted,
+		loop.EventModelRequest,
 		loop.EventModelResponse,
 		loop.EventRunCompleted,
 	}
 	assertEventSequence(t, events, wantEvents)
-	if events[3].ToolCall == nil || events[3].ToolCall.ID != "tc-1" {
-		t.Fatalf("unexpected tool_call_start payload: %+v", events[3])
+	if events[2].Request == nil || len(events[2].Request.Messages) != 1 || len(events[2].Request.Tools) != 1 {
+		t.Fatalf("unexpected step 1 model_request payload: %+v", events[2].Request)
 	}
-	if events[4].ToolResult == nil || events[4].ToolResult.CallID != "tc-1" {
-		t.Fatalf("unexpected tool_call_result payload: %+v", events[4])
+	if events[7].Request == nil || len(events[7].Request.Messages) != 3 {
+		t.Fatalf("unexpected step 2 model_request payload: %+v", events[7].Request)
+	}
+	if events[4].ToolCall == nil || events[4].ToolCall.ID != "tc-1" {
+		t.Fatalf("unexpected tool_call_start payload: %+v", events[4])
+	}
+	if events[5].ToolResult == nil || events[5].ToolResult.CallID != "tc-1" {
+		t.Fatalf("unexpected tool_call_result payload: %+v", events[5])
 	}
 }
 
@@ -419,6 +434,7 @@ func TestMultipleToolCallsSequentialAndParallel(t *testing.T) {
 		wantEvents := []loop.EventType{
 			loop.EventRunStarted,
 			loop.EventTurnStarted,
+			loop.EventModelRequest,
 			loop.EventModelResponse,
 			loop.EventToolCallStart,
 			loop.EventToolCallResult,
@@ -427,6 +443,7 @@ func TestMultipleToolCallsSequentialAndParallel(t *testing.T) {
 			loop.EventToolCallStart,
 			loop.EventToolCallResult,
 			loop.EventTurnStarted,
+			loop.EventModelRequest,
 			loop.EventModelResponse,
 			loop.EventRunCompleted,
 		}
@@ -737,6 +754,7 @@ func TestContextCancellationAndProviderErrors(t *testing.T) {
 		assertEventSequence(t, events, []loop.EventType{
 			loop.EventRunStarted,
 			loop.EventTurnStarted,
+			loop.EventModelRequest,
 			loop.EventModelResponse,
 			loop.EventToolCallStart,
 			loop.EventToolCallResult,
@@ -812,10 +830,12 @@ func TestNilToolsHandling(t *testing.T) {
 		assertEventSequence(t, events, []loop.EventType{
 			loop.EventRunStarted,
 			loop.EventTurnStarted,
+			loop.EventModelRequest,
 			loop.EventModelResponse,
 			loop.EventToolCallStart,
 			loop.EventToolCallResult,
 			loop.EventTurnStarted,
+			loop.EventModelRequest,
 			loop.EventModelResponse,
 			loop.EventRunCompleted,
 		})
@@ -827,9 +847,24 @@ func TestImmutabilityAndEventPayloadCopySafety(t *testing.T) {
 	backing := make([]provider.Message, 1, 8)
 	backing[0] = provider.NewTextMessage(provider.RoleUser, "original")
 	history := backing[:1]
+	temp := float32(0.4)
 
 	p := &mockProvider{
 		fn: func(ctx context.Context, call int, req provider.Request) (provider.Response, error) {
+			// Verify observer mutations to Event.Request did not affect Provider.Generate input.
+			if req.Model != "immutable-model" {
+				t.Fatalf("req.Model was mutated: %q", req.Model)
+			}
+			if req.Temperature == nil || *req.Temperature != 0.4 {
+				t.Fatalf("req.Temperature was mutated: %v", req.Temperature)
+			}
+			if req.Messages[0].Text() != "original" {
+				t.Fatalf("req.Messages[0] was mutated: %q", req.Messages[0].Text())
+			}
+			if len(req.Tools) != 1 || req.Tools[0].Name != "echo" || req.Tools[0].Parameters["type"] != "object" {
+				t.Fatalf("req.Tools was mutated: %+v", req.Tools)
+			}
+
 			if call == 0 {
 				return provider.Response{
 					Message: provider.Message{
@@ -863,6 +898,12 @@ func TestImmutabilityAndEventPayloadCopySafety(t *testing.T) {
 	}
 
 	tools := &mockTools{
+		defs: []provider.ToolDefinition{
+			{
+				Name:       "echo",
+				Parameters: map[string]any{"type": "object"},
+			},
+		},
 		fn: func(ctx context.Context, call provider.ToolCall) provider.ToolResult {
 			// Tool mutating its input args must not mutate transcript.
 			call.Args["msg"] = "corrupted-by-tool"
@@ -875,7 +916,22 @@ func TestImmutabilityAndEventPayloadCopySafety(t *testing.T) {
 	}
 
 	r, err := loop.New(p, tools, loop.Options{
+		Model:       "immutable-model",
+		Temperature: &temp,
 		OnEvent: func(ev loop.Event) {
+			if ev.Request != nil {
+				ev.Request.Model = "corrupted-model"
+				if ev.Request.Temperature != nil {
+					*ev.Request.Temperature = 9.9
+				}
+				if len(ev.Request.Messages) > 0 && len(ev.Request.Messages[0].Parts) > 0 {
+					ev.Request.Messages[0].Parts[0].Text = "corrupted-request-msg"
+				}
+				if len(ev.Request.Tools) > 0 {
+					ev.Request.Tools[0].Name = "corrupted-tool"
+					ev.Request.Tools[0].Parameters["type"] = "corrupted"
+				}
+			}
 			if ev.Response != nil && len(ev.Response.Message.Parts) > 0 {
 				ev.Response.Message.Parts[0].Text = "corrupted-response"
 				if ev.Response.Message.Parts[0].ToolCall != nil {
@@ -987,9 +1043,9 @@ func TestConcurrentRunnerRunCalls(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Each worker emits 10 events: run_started, turn1, model1, 2*(start+result), turn2, model2, run_completed.
-	if got := eventCount.Load(); got != workers*10 {
-		t.Fatalf("expected %d total events, got %d", workers*10, got)
+	// Each worker emits 12 events: run_started, turn1, req1, model1, 2*(start+result), turn2, req2, model2, run_completed.
+	if got := eventCount.Load(); got != workers*12 {
+		t.Fatalf("expected %d total events, got %d", workers*12, got)
 	}
 }
 
