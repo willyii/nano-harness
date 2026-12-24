@@ -1,0 +1,39 @@
+# nano-harness
+
+> A minimal, hackable AI agent harness built from scratch.
+
+> **Status:** Early development (private WIP). Architecture, tech stack, and core modules are actively being designed.
+
+## Overview
+
+`nano-harness` is a personal open-source toy project exploring how to build a clean, understandable **agent harness** from first principles — the runtime scaffolding that turns an LLM into a reliable, tool-using agent.
+
+## Planned Building Blocks
+
+- **Agent Loop**: Turn orchestration, stop conditions, retries, and streaming.
+- **Tool Runtime**: Tool schema definitions, structured execution, validation, and safety boundaries.
+- **Context & Memory**: Prompt assembly, conversation state, compaction, and working memory.
+- **Observability**: Lightweight tracing, logging, and replay of agent trajectories.
+- **Evaluation**: Reproducible harnesses for testing agent behavior on sample tasks.
+
+## Getting Started
+
+```bash
+# Copy environment variable template
+cp .env.example .env
+```
+
+*(Setup and run instructions will be added once the initial tech stack and prototype are chosen.)*
+
+## Roadmap
+
+- [x] Basic repository setup
+- [ ] Choose tech stack & core design
+- [ ] Implement minimal agent loop + first tool
+- [ ] Add tracing / trajectory logging
+- [ ] Add evaluation harness & examples
+- [ ] Prepare for public open-source release
+
+## License
+
+MIT © 2026 WillYii
