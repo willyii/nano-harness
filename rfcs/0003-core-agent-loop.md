@@ -29,6 +29,59 @@ This RFC defines the core multi-turn agent loop (`internal/loop`) — the heart 
 
 ## 4. Proposed Design
 
+### Architecture & Loop Diagrams
+
+#### Component Boundaries & Event Stream
+
+```mermaid
+flowchart LR
+    Caller["Caller\n(CLI / Future HTTP+SSE Server)"]
+    Runner["internal/loop\nRunner"]
+    Provider["internal/provider\nProvider (RFC-0002)"]
+    ToolExec["loop.ToolExecutor\n(Consumer Interface)"]
+    ToolReg["internal/tool\nRegistry (RFC-0004)"]
+    Observer["EventHandler\n(OnEvent Callback)"]
+
+    Caller -->|"Run(ctx, history)"| Runner
+    Runner -->|"Generate(ctx, req)"| Provider
+    Runner -->|"Definitions() / Execute()"| ToolExec
+    ToolReg -.->|"implements implicitly"| ToolExec
+    Runner -->|"Event stream\n(run/turn/model/tool)"| Observer
+    Observer -.->|"renders / streams"| Caller
+```
+
+#### Core Agent Loop State Machine
+
+```mermaid
+flowchart TD
+    Start(["Run(ctx, history)"]) --> Init["Clone history\nEmit EventRunStarted"]
+    Init --> CheckStep{"step <= MaxSteps?"}
+
+    CheckStep -- "No" --> MaxSteps["Emit EventRunCompleted\n(StopReasonMaxSteps)"]
+    MaxSteps --> ReturnErr(["Return partial Result + ErrMaxStepsReached"])
+
+    CheckStep -- "Yes" --> CheckCtx{"ctx.Err() != nil?"}
+    CheckCtx -- "Yes" --> Canceled["Emit EventRunCompleted\n(StopReasonCanceled)"]
+    Canceled --> ReturnCtxErr(["Return partial Result + ctx.Err()"])
+
+    CheckCtx -- "No" --> TurnStart["Emit EventTurnStarted\nCall Provider.Generate(ctx, req)"]
+    TurnStart --> GenOK{"Generate succeeded?"}
+
+    GenOK -- "No" --> GenErr["Emit EventRunCompleted\n(StopReasonCanceled / StopReasonError)"]
+    GenErr --> ReturnGenErr(["Return partial Result + err"])
+
+    GenOK -- "Yes" --> AppendMsg["Sum Usage + Append resp.Message\n(keep PartThought & ThoughtSignature)\nEmit EventModelResponse"]
+    AppendMsg --> HasTools{"resp.Message.ToolCalls() > 0?"}
+
+    HasTools -- "No" --> Done["Map StopReason\n(completed / max_tokens / safety)\nEmit EventRunCompleted"]
+    Done --> ReturnOK(["Return Result, nil"])
+
+    HasTools -- "Yes" --> ExecTools["Execute ToolCalls\n(Sequential or Parallel, ordered)\nEmit EventToolCallStart / Result"]
+    ExecTools --> AppendToolRes["Append ToolResultMessage\n(tool errors fed back as IsError: true)"]
+    AppendToolRes --> NextStep["step++"]
+    NextStep --> CheckStep
+```
+
 ### Core Abstractions & Interfaces
 
 #### Package Layout

@@ -8,6 +8,27 @@
 
 `nano-harness` is a personal open-source toy project exploring how to build a clean, understandable **agent harness** from first principles — the runtime scaffolding that turns an LLM into a reliable, tool-using agent.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    Caller["Caller\n(CLI / Future HTTP+SSE Server)"]
+    Runner["internal/loop\nCore Agent Loop (RFC-0003)"]
+    Provider["internal/provider\nModel Provider (RFC-0002)"]
+    ToolExec["loop.ToolExecutor\n(Consumer Interface)"]
+    ToolReg["internal/tool\nLocal Tools (RFC-0004)"]
+    Observer["EventHandler\n(OnEvent Stream)"]
+
+    Caller -->|"Run(ctx, history)"| Runner
+    Runner -->|"Generate(ctx, req)"| Provider
+    Runner -->|"Definitions() / Execute()"| ToolExec
+    ToolReg -.->|"implements implicitly"| ToolExec
+    Runner -->|"Lifecycle Events"| Observer
+    Observer -.->|"renders / streams"| Caller
+```
+
+*(See [RFC-0003](./rfcs/0003-core-agent-loop.md) for the full agent loop state machine and design details.)*
+
 ## Planned Building Blocks
 
 - **Agent Loop**: Turn orchestration, stop conditions, retries, and streaming.
