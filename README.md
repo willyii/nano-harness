@@ -107,4 +107,4 @@ go test -race -v ./...
 
 ## License
 
-MIT © 2026 WillYii
+[MIT + NO CLAUDE (MITNC-1.0)](./LICENSE) © 2026 WillYii
