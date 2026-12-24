@@ -1,6 +1,6 @@
 # RFC-0003: Core Agent Loop & Event Stream
 
-- **Status**: Draft
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-24
 - **Updated**: 2026-12-24
@@ -257,18 +257,23 @@ func (r *Runner) Run(ctx context.Context, history []provider.Message) (Result, e
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits 0 with no warnings.
-- [ ] `go test -race -count=1 -v ./...` passes completely offline, including all `internal/loop` unit and concurrency tests.
-- [ ] Dependency boundary check: `go list -f '{{.Imports}}' ./internal/loop` confirms `internal/loop` imports only stdlib and `internal/provider` (no `google.golang.org/genai`, no `os`, no `internal/tool`).
-- [ ] `git status` confirms no secrets or `.env` files are tracked.
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits 0 with no warnings.
+- [x] `go test -race -count=1 -v ./...` passes completely offline, including all `internal/loop` unit and concurrency tests.
+- [x] Dependency boundary check: `go list -f '{{.Imports}}' ./internal/loop` confirms `internal/loop` imports only stdlib and `internal/provider` (no `google.golang.org/genai`, no `os`, no `internal/tool`).
+- [x] `git status` confirms no secrets or `.env` files are tracked.
 
 ## 8. Open Questions
 
-- [ ] Confirm splitting Loop (`RFC-0003`) before Local Tools (`RFC-0004`) using a consumer-defined `ToolExecutor` interface.
-- [ ] Confirm default `MaxSteps = 10` and `ParallelTools = false` by default (opt-in concurrent tool execution per `Runner`).
-- [ ] Confirm using synchronous `OnEvent func(Event)` callback (rather than a Go channel) for v0 event observation.
+- [x] Confirm splitting Loop (`RFC-0003`) before Local Tools (`RFC-0004`) using a consumer-defined `ToolExecutor` interface.
+- [x] Confirm default `MaxSteps = 10` and `ParallelTools = false` by default (opt-in concurrent tool execution per `Runner`).
+- [x] Confirm using synchronous `OnEvent func(Event)` callback (rather than a Go channel) for v0 event observation.
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Files added**:
+  - `internal/loop/events.go`: `EventType`, `Event`, and `EventHandler` definitions.
+  - `internal/loop/loop.go`: `ToolExecutor`, `Options`, `StopReason`, `Result`, immutable `Runner`, `New`, and `(*Runner).Run` with deep cloning of history/requests/events, ordered sequential & parallel tool execution, serialized `OnEvent` dispatch, `tools == nil` error synthesis, and prompt `ctx.Err()` checks before each turn and after tool execution.
+  - `internal/loop/loop_test.go`: Offline unit and `-race` tests covering validation/defaults, single-turn stop reasons, multi-turn `PartThought`/`ThoughtSignature` preservation & `Usage` accumulation, sequential and barrier-verified parallel tool execution ordering, tool error recovery, `MaxSteps` exhaustion, context cancellation/provider errors, `tools == nil` handling, immutability guarantees, concurrent `Runner.Run` calls, and exact event sequences.
+- **Verification**: All acceptance criteria passed (`gofmt -l .`, `go vet ./...`, `go test -race -count=1 -v ./...`, `go list -f '{{.Imports}}' ./internal/loop` -> `[context errors github.com/WillYii/nano-harness/internal/provider slices sync time]`, and clean `git status`).
+- **Next step**: Implement `RFC-0004` (`internal/tool` local tools & CLI loop integration).
