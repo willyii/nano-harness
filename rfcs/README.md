@@ -1,0 +1,25 @@
+# RFCs (Request for Comments)
+
+Design documents for `nano-harness`. Every significant architectural decision, new core module, or interface change starts here before code is written.
+
+## Lifecycle
+
+| Status | Meaning |
+| :--- | :--- |
+| `Draft` | Under discussion and refinement. **Do not implement yet.** |
+| `Approved` | Signed off by the repository owner. Ready for implementation. |
+| `Implemented` | Shipped in code and verified against acceptance criteria. |
+| `Superseded` | Replaced by a newer RFC (link the replacement in the header). |
+| `Rejected` | Explicitly decided against; kept for historical context. |
+
+## Conventions
+
+- File naming: `NNNN-short-kebab-title.md` (zero-padded 4-digit sequence starting at `0001`).
+- Start from [0000-template.md](./0000-template.md).
+- Keep RFCs lightweight and concrete — aim for 1–2 pages focused on interfaces, trade-offs, non-goals, and verifiable acceptance criteria.
+
+## RFC Index
+
+| RFC | Title | Status | Created | Updated |
+| :--- | :--- | :--- | :--- | :--- |
+| [0000](./0000-template.md) | RFC Template | Template | 2026-12-24 | 2026-12-24 |

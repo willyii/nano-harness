@@ -16,6 +16,14 @@
 - **Observability**: Lightweight tracing, logging, and replay of agent trajectories.
 - **Evaluation**: Reproducible harnesses for testing agent behavior on sample tasks.
 
+## Development Workflow
+
+`nano-harness` follows a lightweight **RFC-first, agent-assisted** development workflow:
+
+- Read [AGENTS.md](./AGENTS.md) for project principles and workflow rules.
+- Browse [rfcs/](./rfcs/README.md) for design docs and the [RFC template](./rfcs/0000-template.md).
+- Workspace skills live in `.agents/skills/` (`draft-rfc`, `implement-rfc`).
+
 ## Getting Started
 
 ```bash
