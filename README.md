@@ -26,17 +26,42 @@
 
 ## Getting Started
 
+### Prerequisites
+
+- [Go 1.24+](https://go.dev/dl/)
+
+### Setup
+
 ```bash
-# Copy environment variable template
+# Copy environment variable template and configure GEMINI_API_KEY
 cp .env.example .env
 ```
 
-*(Setup and run instructions will be added once the initial tech stack and prototype are chosen.)*
+### Build & Run
+
+```bash
+# Print version (does not require GEMINI_API_KEY)
+go run ./cmd/nano-harness --version
+
+# Show CLI flags
+go run ./cmd/nano-harness --help
+
+# Build local binary
+go build -o bin/nano-harness ./cmd/nano-harness
+```
+
+### Verify
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race -v ./...
+```
 
 ## Roadmap
 
 - [x] Basic repository setup
-- [ ] Choose tech stack & core design
+- [x] Choose tech stack & core design
 - [ ] Implement minimal agent loop + first tool
 - [ ] Add tracing / trajectory logging
 - [ ] Add evaluation harness & examples

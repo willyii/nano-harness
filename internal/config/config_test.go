@@ -1,0 +1,313 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func unsetEnv(t *testing.T, key string) {
+	t.Helper()
+	orig, existed := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if existed {
+			_ = os.Setenv(key, orig)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+func writeTempEnvFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp env file: %v", err)
+	}
+	return path
+}
+
+func TestLoadFromOSEnv(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "os-secret-key")
+	t.Setenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+	wantWorkDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.env"))
+	if err != nil {
+		t.Fatalf("Load returned unexpected error: %v", err)
+	}
+
+	if cfg.GeminiAPIKey != "os-secret-key" {
+		t.Errorf("GeminiAPIKey = %q, want %q", cfg.GeminiAPIKey, "os-secret-key")
+	}
+	if cfg.DefaultModel != "gemini-3.8-flash" {
+		t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, "gemini-3.8-flash")
+	}
+	if cfg.WorkDir != wantWorkDir {
+		t.Errorf("WorkDir = %q, want %q", cfg.WorkDir, wantWorkDir)
+	}
+}
+
+func TestLoadDefaultsWithMissingEnvFile(t *testing.T) {
+	unsetEnv(t, "GEMINI_API_KEY")
+	unsetEnv(t, "GEMINI_MODEL")
+
+	wantWorkDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+
+	cfg, err := Load(filepath.Join(t.TempDir(), "does-not-exist.env"))
+	if err != nil {
+		t.Fatalf("Load returned unexpected error: %v", err)
+	}
+
+	if cfg.GeminiAPIKey != "" {
+		t.Errorf("GeminiAPIKey = %q, want empty string", cfg.GeminiAPIKey)
+	}
+	if cfg.DefaultModel != DefaultGeminiModel {
+		t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, DefaultGeminiModel)
+	}
+	if cfg.WorkDir != wantWorkDir {
+		t.Errorf("WorkDir = %q, want %q", cfg.WorkDir, wantWorkDir)
+	}
+}
+
+func TestLoadEmptyEnvFilePath(t *testing.T) {
+	unsetEnv(t, "GEMINI_API_KEY")
+	unsetEnv(t, "GEMINI_MODEL")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load(\"\") returned unexpected error: %v", err)
+	}
+	if cfg.DefaultModel != DefaultGeminiModel {
+		t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, DefaultGeminiModel)
+	}
+}
+
+func TestLoadFromDotEnvFallback(t *testing.T) {
+	unsetEnv(t, "GEMINI_API_KEY")
+	unsetEnv(t, "GEMINI_MODEL")
+
+	envContent := strings.Join([]string{
+		"# Comment at top",
+		"   # Indented comment",
+		"",
+		"  GEMINI_API_KEY = \"file-secret=with=equals\"  ",
+		"GEMINI_MODEL = 'gemini-3.8-flash'",
+		"UNUSED_KEY=ignored",
+		"",
+	}, "\r\n")
+
+	envPath := writeTempEnvFile(t, ".env", envContent)
+
+	cfg, err := Load(envPath)
+	if err != nil {
+		t.Fatalf("Load returned unexpected error: %v", err)
+	}
+
+	if cfg.GeminiAPIKey != "file-secret=with=equals" {
+		t.Errorf("GeminiAPIKey = %q, want %q", cfg.GeminiAPIKey, "file-secret=with=equals")
+	}
+	if cfg.DefaultModel != "gemini-3.8-flash" {
+		t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, "gemini-3.8-flash")
+	}
+}
+
+func TestLoadDotEnvValueParsing(t *testing.T) {
+	tests := []struct {
+		name      string
+		content   string
+		wantKey   string
+		wantModel string
+	}{
+		{
+			name:      "unquoted whitespace trimmed",
+			content:   "  GEMINI_API_KEY  =  plain-key  \n  GEMINI_MODEL  =  gemini-3.8-flash  \n",
+			wantKey:   "plain-key",
+			wantModel: "gemini-3.8-flash",
+		},
+		{
+			name:      "quoted inner spaces preserved",
+			content:   "GEMINI_API_KEY=\"  spaced key  \"\nGEMINI_MODEL='gemini-3.8-flash'\n",
+			wantKey:   "  spaced key  ",
+			wantModel: "gemini-3.8-flash",
+		},
+		{
+			name:      "empty quoted values",
+			content:   "GEMINI_API_KEY=\"\"\nGEMINI_MODEL=''\n",
+			wantKey:   "",
+			wantModel: DefaultGeminiModel,
+		},
+		{
+			name:      "unmatched quotes left intact",
+			content:   "GEMINI_API_KEY=\"unclosed\nGEMINI_MODEL='mixed\"\n",
+			wantKey:   "\"unclosed",
+			wantModel: "'mixed\"",
+		},
+		{
+			name:      "later duplicate key wins",
+			content:   "GEMINI_API_KEY=first\nGEMINI_API_KEY=second\nGEMINI_MODEL=first-model\nGEMINI_MODEL=second-model\n",
+			wantKey:   "second",
+			wantModel: "second-model",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetEnv(t, "GEMINI_API_KEY")
+			unsetEnv(t, "GEMINI_MODEL")
+
+			envPath := writeTempEnvFile(t, ".env", tc.content)
+			cfg, err := Load(envPath)
+			if err != nil {
+				t.Fatalf("Load returned unexpected error: %v", err)
+			}
+			if cfg.GeminiAPIKey != tc.wantKey {
+				t.Errorf("GeminiAPIKey = %q, want %q", cfg.GeminiAPIKey, tc.wantKey)
+			}
+			if cfg.DefaultModel != tc.wantModel {
+				t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, tc.wantModel)
+			}
+		})
+	}
+}
+
+func TestLoadOSEnvPrecedenceOverDotEnv(t *testing.T) {
+	t.Run("non-empty OS env overrides dotenv", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "os-key")
+		t.Setenv("GEMINI_MODEL", "os-model")
+
+		envPath := writeTempEnvFile(t, ".env", "GEMINI_API_KEY=file-key\nGEMINI_MODEL=file-model\n")
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.GeminiAPIKey != "os-key" {
+			t.Errorf("GeminiAPIKey = %q, want %q", cfg.GeminiAPIKey, "os-key")
+		}
+		if cfg.DefaultModel != "os-model" {
+			t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, "os-model")
+		}
+	})
+
+	t.Run("explicitly empty OS env overrides dotenv via LookupEnv", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
+
+		envPath := writeTempEnvFile(t, ".env", "GEMINI_API_KEY=file-key\nGEMINI_MODEL=file-model\n")
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.GeminiAPIKey != "" {
+			t.Errorf("GeminiAPIKey = %q, want empty string", cfg.GeminiAPIKey)
+		}
+		if cfg.DefaultModel != DefaultGeminiModel {
+			t.Errorf("DefaultModel = %q, want %q", cfg.DefaultModel, DefaultGeminiModel)
+		}
+	})
+}
+
+func TestLoadMalformedEnvFile(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		wantLineRef string
+	}{
+		{
+			name:        "missing equals sign",
+			content:     "# valid comment\n\nNOT_A_PAIR\nGEMINI_API_KEY=ok\n",
+			wantLineRef: ":3:",
+		},
+		{
+			name:        "empty key",
+			content:     "GEMINI_API_KEY=ok\n=missing-key\n",
+			wantLineRef: ":2:",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			envPath := writeTempEnvFile(t, "bad.env", tc.content)
+			_, err := Load(envPath)
+			if err == nil {
+				t.Fatalf("Load(%q) succeeded, want error", envPath)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, envPath) {
+				t.Errorf("error %q does not include file path %q", msg, envPath)
+			}
+			if !strings.Contains(msg, tc.wantLineRef) {
+				t.Errorf("error %q does not include line reference %q", msg, tc.wantLineRef)
+			}
+		})
+	}
+}
+
+func TestLoadEnvFileReadError(t *testing.T) {
+	dirPath := t.TempDir()
+	_, err := Load(dirPath)
+	if err == nil {
+		t.Fatalf("Load(%q) on directory succeeded, want error", dirPath)
+	}
+	if !strings.Contains(err.Error(), dirPath) {
+		t.Errorf("error %q does not include path %q", err.Error(), dirPath)
+	}
+}
+
+func TestConfigRedactsAPIKey(t *testing.T) {
+	const secret = "super-secret-gemini-api-key-12345"
+	cfg := Config{
+		GeminiAPIKey: secret,
+		DefaultModel: DefaultGeminiModel,
+		WorkDir:      "/tmp/work",
+	}
+
+	formatted := []struct {
+		name string
+		out  string
+	}{
+		{"String", cfg.String()},
+		{"GoString", cfg.GoString()},
+		{"%s", fmt.Sprintf("%s", cfg)},
+		{"%v", fmt.Sprintf("%v", cfg)},
+		{"%+v", fmt.Sprintf("%+v", cfg)},
+		{"%#v", fmt.Sprintf("%#v", cfg)},
+		{"ptr %v", fmt.Sprintf("%v", &cfg)},
+		{"ptr %#v", fmt.Sprintf("%#v", &cfg)},
+	}
+
+	for _, item := range formatted {
+		t.Run(item.name, func(t *testing.T) {
+			if strings.Contains(item.out, secret) {
+				t.Errorf("%s leaked secret: %s", item.name, item.out)
+			}
+			if !strings.Contains(item.out, redactedValue) {
+				t.Errorf("%s did not include %q: %s", item.name, redactedValue, item.out)
+			}
+		})
+	}
+
+	emptyCfg := Config{
+		GeminiAPIKey: "",
+		DefaultModel: DefaultGeminiModel,
+		WorkDir:      "/tmp/work",
+	}
+	if strings.Contains(emptyCfg.String(), redactedValue) {
+		t.Errorf("empty GeminiAPIKey should not show %q: %s", redactedValue, emptyCfg.String())
+	}
+	if strings.Contains(emptyCfg.GoString(), redactedValue) {
+		t.Errorf("empty GeminiAPIKey GoString should not show %q: %s", redactedValue, emptyCfg.GoString())
+	}
+}

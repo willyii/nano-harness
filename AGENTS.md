@@ -30,6 +30,7 @@ This repository uses a lightweight **RFC-driven workflow** where humans own dire
 3. **No Silent Spec Drift**: If implementation uncovers a flaw, edge case, or better design that conflicts with an approved RFC, stop and propose an update to the RFC before diverging.
 4. **Verify Against Acceptance Criteria**: Before marking an RFC `Implemented`, run and verify every check listed in its `Acceptance Criteria & Verification` section.
 5. **Never Commit Secrets**: Keep API keys and credentials in `.env` (gitignored); document required variables in `.env.example`.
+6. **Use Swarm for RFC Implementation**: When implementing an approved RFC, always coordinate execution using the `swarm` tool (loading `swarm_pane` first for the Overview plan) with dedicated builder and independent verifier/reviewer workers.
 
 ## 3. Repository Workflow Assets
 

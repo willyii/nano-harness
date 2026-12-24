@@ -20,10 +20,12 @@ Turn an `Approved` RFC into clean, tested code while keeping the codebase and RF
 2. **Load Project Context**
    - Read `AGENTS.md`, any prerequisite RFCs referenced by this RFC, and the relevant files in the repository.
 
-3. **Execute Incrementally**
-   - Follow the RFC's **Implementation Plan** in order.
+3. **Execute via Swarm**
+   - Always orchestrate RFC implementation using the `swarm` tool (first read the `swarm_pane` skill and write `plan.json` so the Swarm UI Overview stays up to date).
+   - Set a clear swarm title (`swarm` `action: "title"`), spawn focused worker(s) (`swarm` `action: "add"`) to implement the RFC's **Implementation Plan** in order, and spawn an independent verifier/reviewer worker to audit compliance and re-run every acceptance check.
    - Stay strictly within scope — treat the RFC's **Non-Goals** as hard boundaries.
    - Keep code minimal, readable, and consistent with existing conventions.
+   - Clean up workers (`swarm` `action: "kill"`) once all work is verified and landed.
 
 4. **Handle Spec Drift Explicitly**
    - If implementation reveals a contradiction, missing detail, or significantly better interface that departs from the approved RFC:

@@ -23,3 +23,4 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | RFC | Title | Status | Created | Updated |
 | :--- | :--- | :--- | :--- | :--- |
 | [0000](./0000-template.md) | RFC Template | Template | 2026-12-24 | 2026-12-24 |
+| [0001](./0001-go-foundation-and-layout.md) | Go Project Foundation & Repository Layout | Implemented | 2026-12-24 | 2026-12-24 |
