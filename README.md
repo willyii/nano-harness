@@ -28,7 +28,7 @@
 
 ### Prerequisites
 
-- [Go 1.24+](https://go.dev/dl/)
+- [Go 1.25+](https://go.dev/dl/)
 
 ### Setup
 
@@ -45,6 +45,12 @@ go run ./cmd/nano-harness --version
 
 # Show CLI flags
 go run ./cmd/nano-harness --help
+
+# Send a single-turn prompt to Gemini (requires GEMINI_API_KEY in env or .env)
+go run ./cmd/nano-harness --prompt "Reply with the single word: pong"
+
+# Print model reasoning thoughts to stderr (if returned by the model)
+go run ./cmd/nano-harness --prompt "Explain Go interfaces in one sentence" --show-thoughts
 
 # Build local binary
 go build -o bin/nano-harness ./cmd/nano-harness
