@@ -25,3 +25,5 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | [0000](./0000-template.md) | RFC Template | Template | 2026-12-24 | 2026-12-24 |
 | [0001](./0001-go-foundation-and-layout.md) | Go Project Foundation & Repository Layout | Implemented | 2026-12-24 | 2026-12-24 |
 | [0002](./0002-model-provider-and-gemini.md) | Model Provider Interface & Gemini Adapter | Implemented | 2026-12-24 | 2026-12-24 |
+| [0003](./0003-core-agent-loop.md) | Core Agent Loop & Event Stream | Draft | 2026-12-24 | 2026-12-24 |
+| [0004](./0004-tool-runtime-and-local-tools.md) | Tool Runtime, Local Tools & CLI Loop Integration | Draft | 2026-12-24 | 2026-12-24 |
