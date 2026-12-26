@@ -23,7 +23,7 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 
 ## RFC Index
 
-> **Append-only numbering**: Files remain flat in `rfcs/NNNN-*.md` with sequential IDs, grouped below by milestone/theme for readability. Next unused RFC number: `0019`.
+> **Append-only numbering**: Files remain flat in `rfcs/NNNN-*.md` with sequential IDs, grouped below by milestone/theme for readability. Next unused RFC number: `0022`.
 
 ### Template
 
@@ -73,3 +73,6 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | [0009](./0009-branching-and-time-travel-editing.md) | Conversation Branching & Time-Travel Editing | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
 | [0016](./0016-long-horizon-context-engineering.md) | Long-Horizon Context Engineering & Anti-Degradation | Draft (TODO) | 0015 | 2026-12-25 | 2026-12-25 |
+| [0019](./0019-client-ui-and-frontend.md) | Client UI & Interactive Frontend | Draft (TODO) | 0018 | 2026-12-26 | 2026-12-26 |
+| [0020](./0020-harness-test-scripts-and-verification-suite.md) | Harness Test Scripts & Repeatable Verification Suite | Draft (TODO) | 0004 | 2026-12-26 | 2026-12-26 |
+| [0021](./0021-system-prompts-tools-and-skills.md) | System Prompts, Built-in Tools & Skills | Draft (TODO) | 0004 | 2026-12-26 | 2026-12-26 |
