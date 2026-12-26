@@ -23,7 +23,7 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 
 ## RFC Index
 
-> **Append-only numbering**: Files remain flat in `rfcs/NNNN-*.md` with sequential IDs, grouped below by milestone/theme for readability. Next unused RFC number: `0017`.
+> **Append-only numbering**: Files remain flat in `rfcs/NNNN-*.md` with sequential IDs, grouped below by milestone/theme for readability. Next unused RFC number: `0019`.
 
 ### Template
 
@@ -59,10 +59,17 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | [0014](./0014-llm-structured-summarization-compaction.md) | LLM-Driven Structured Summarization Compaction | Implemented | 0013 | 2026-12-25 | 2026-12-25 |
 | [0015](./0015-automatic-and-mid-loop-compaction.md) | Automatic & Mid-Loop Context Compaction | Implemented | 0014 | 2026-12-25 | 2026-12-25 |
 
+### v0.3 — Agent Service & HTTP API
+
+| RFC | Title | Status | Depends On | Created | Updated |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| [0010](./0010-agent-service-and-conversation-api.md) | Agent Service & Conversation Management API (Split → 0017, 0018) | Approved | 0011, 0012, 0015 | 2026-12-25 | 2026-12-26 |
+| [0017](./0017-in-process-agent-service.md) | In-Process Agent Service & Concurrency Control | Approved | 0011, 0012, 0015 | 2026-12-26 | 2026-12-26 |
+| [0018](./0018-http-sse-agent-server.md) | Localhost HTTP + SSE Agent Server | Approved | 0017 | 2026-12-26 | 2026-12-26 |
+
 ### Upcoming / Planned
 
 | RFC | Title | Status | Depends On | Created | Updated |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | [0009](./0009-branching-and-time-travel-editing.md) | Conversation Branching & Time-Travel Editing | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
-| [0010](./0010-agent-service-and-conversation-api.md) | Agent Service & Conversation Management API | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
 | [0016](./0016-long-horizon-context-engineering.md) | Long-Horizon Context Engineering & Anti-Degradation | Draft (TODO) | 0015 | 2026-12-25 | 2026-12-25 |
