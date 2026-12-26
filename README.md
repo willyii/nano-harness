@@ -39,7 +39,7 @@ flowchart LR
 - **Agent Loop (`internal/loop`)** *(Implemented — RFC-0003)*: Stateless, concurrency-safe multi-turn `Runner` with deterministic stop conditions and structured lifecycle events.
 - **Tool Runtime (`internal/tool`)** *(Implemented — RFC-0004)*: `Tool` registry and workspace-confined local tools (`read_file`, `list_dir`, `bash`) wired into the CLI.
 - **Observability (`internal/trace`)** *(Implemented — RFC-0005)*: Zero-dependency, append-friendly JSONL trajectory tracing (`--trace`) capturing full requests, responses, and tool calls.
-- **Conversation Sessions & SQLite Store (`internal/store`, `internal/store/sqlite`, CLI)** *(Implemented — RFC-0006, RFC-0011)*: Durable multi-turn sessions (`--session <id>`) stored in a zero-CGO SQLite database (`~/.nano-harness/sessions.db`, configurable via `NANO_HARNESS_DB` or `--db`), with seamless `--max-steps` continuation, optional `--trace` teeing, and backwards-compatible `.jsonl` file sessions (`--session path/to/file.jsonl`).
+- **Conversation Sessions & SQLite Store (`internal/store`, `internal/store/sqlite`, CLI)** *(Implemented — RFC-0006, RFC-0011, RFC-0012)*: Durable multi-turn sessions (`--session <id>`) stored in a zero-CGO SQLite database (`~/.nano-harness/sessions.db`, configurable via `NANO_HARNESS_DB` or `--db`), with seamless `--max-steps` continuation, optional `--trace` teeing, `sessions` management subcommands (`list`, `show`, `delete`, `export`, `import`), and backwards-compatible `.jsonl` file sessions (`--session path/to/file.jsonl`).
 - **Evaluation** *(Planned)*: Reproducible harnesses for replaying and evaluating agent trajectories.
 
 ## Development Workflow
@@ -100,6 +100,15 @@ go run ./cmd/nano-harness --session maxsteps-demo --verbose
 go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "Remember the code word: MANGO."
 go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "What was the code word?"
 
+# Manage SQLite sessions and interop with RFC-0005 JSONL traces
+go run ./cmd/nano-harness sessions list
+go run ./cmd/nano-harness sessions list --limit 10 --json
+go run ./cmd/nano-harness sessions show demo
+go run ./cmd/nano-harness sessions export demo | jq 'select(.type == "model_request" and .step == 1) | .request'
+go run ./cmd/nano-harness sessions export --out traces/demo-export.jsonl demo
+go run ./cmd/nano-harness sessions import --id demo-imported traces/demo-export.jsonl
+go run ./cmd/nano-harness sessions delete demo-imported
+
 # Build local binary
 go build -o bin/nano-harness ./cmd/nano-harness
 ```
@@ -121,6 +130,7 @@ go test -race -v ./...
 - [x] Prepare for public open-source release
 - [x] Add conversation sessions & resume (`RFC-0006`)
 - [x] Add SQLite session store backend (`RFC-0011`)
+- [x] Add session CLI management & JSONL interop (`RFC-0012`)
 - [ ] Add evaluation harness & examples
 
 ## License

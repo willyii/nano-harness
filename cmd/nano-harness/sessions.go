@@ -1,0 +1,618 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/WillYii/nano-harness/internal/config"
+	"github.com/WillYii/nano-harness/internal/loop"
+	"github.com/WillYii/nano-harness/internal/provider"
+	"github.com/WillYii/nano-harness/internal/store"
+	"github.com/WillYii/nano-harness/internal/store/sqlite"
+)
+
+const (
+	defaultListLimit = 20
+	sessionOpTimeout = 30 * time.Second
+)
+
+type sessionJSON struct {
+	ID        string    `json:"id"`
+	Title     string    `json:"title,omitempty"`
+	WorkDir   string    `json:"workdir,omitempty"`
+	Model     string    `json:"model,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	RunCount  int       `json:"run_count"`
+}
+
+type runJSON struct {
+	ID         string          `json:"id"`
+	Model      string          `json:"model,omitempty"`
+	Steps      int             `json:"steps"`
+	StopReason loop.StopReason `json:"stop_reason,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	Usage      provider.Usage  `json:"usage"`
+	StartedAt  time.Time       `json:"started_at"`
+	FinishedAt *time.Time      `json:"finished_at,omitempty"`
+}
+
+type sessionDetailJSON struct {
+	Session      sessionJSON `json:"session"`
+	MessageCount int         `json:"message_count"`
+	Runs         []runJSON   `json:"runs"`
+}
+
+func runSessions(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printSessionsUsage(stderr)
+		return 2
+	}
+
+	switch args[0] {
+	case "-h", "--help", "help":
+		printSessionsUsage(stderr)
+		return 0
+	case "list":
+		return runSessionsList(args[1:], stdout, stderr)
+	case "show":
+		return runSessionsShow(args[1:], stdout, stderr)
+	case "delete":
+		return runSessionsDelete(args[1:], stdout, stderr)
+	case "export":
+		return runSessionsExport(args[1:], stdout, stderr)
+	case "import":
+		return runSessionsImport(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "error: unknown sessions subcommand %q\n\n", args[0])
+		printSessionsUsage(stderr)
+		return 2
+	}
+}
+
+func printSessionsUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: nano-harness sessions <subcommand> [flags]")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Subcommands:")
+	fmt.Fprintln(w, "  list   [--db <path>] [--limit N] [--workdir <dir>] [--json]")
+	fmt.Fprintln(w, "  show   [--db <path>] [--json] <session-id>")
+	fmt.Fprintln(w, "  delete [--db <path>] <session-id>")
+	fmt.Fprintln(w, "  export [--db <path>] [--out <path>] <session-id>")
+	fmt.Fprintln(w, "  import [--db <path>] [--id <session-id>] <path.jsonl>")
+}
+
+func resolveSessionsDBPath(dbFlag string) (string, error) {
+	if d := strings.TrimSpace(dbFlag); d != "" {
+		return d, nil
+	}
+	cfg, err := config.Load(".env")
+	if err != nil {
+		return "", err
+	}
+	return cfg.DBPath, nil
+}
+
+func dbFileExists(path string) (bool, error) {
+	if path == ":memory:" || strings.HasPrefix(path, "file::memory:") {
+		return true, nil
+	}
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func runSessionsList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("nano-harness sessions list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	limit := fs.Int("limit", defaultListLimit, "Maximum number of sessions to display")
+	workDir := fs.String("workdir", "", "Filter sessions by working directory")
+	asJSON := fs.Bool("json", false, "Output sessions as JSON")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions list [--db <path>] [--limit N] [--workdir <dir>] [--json]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "error: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		fs.Usage()
+		return 2
+	}
+	if *limit < 0 {
+		fmt.Fprintf(stderr, "error: --limit must be >= 0\n")
+		return 2
+	}
+
+	effectiveDBPath, err := resolveSessionsDBPath(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exists, err := dbFileExists(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !exists {
+		if *asJSON {
+			fmt.Fprintln(stdout, "[]")
+		} else {
+			fmt.Fprintln(stdout, "No sessions found.")
+		}
+		return 0
+	}
+
+	s, err := sqlite.Open(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+
+	sessions, err := s.ListSessions(ctx, store.ListOptions{
+		Limit:   *limit,
+		WorkDir: strings.TrimSpace(*workDir),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		out := make([]sessionJSON, 0, len(sessions))
+		for _, sess := range sessions {
+			out = append(out, toSessionJSON(sess))
+		}
+		if err := writeJSON(stdout, out); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(sessions) == 0 {
+		fmt.Fprintln(stdout, "No sessions found.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tUPDATED\tRUNS\tMODEL\tWORKDIR\tTITLE")
+	for _, sess := range sessions {
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n",
+			sess.ID,
+			sess.UpdatedAt.UTC().Format(time.RFC3339),
+			sess.RunCount,
+			sess.Model,
+			sess.WorkDir,
+			sess.Title,
+		)
+	}
+	if err := tw.Flush(); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runSessionsShow(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("nano-harness sessions show", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	asJSON := fs.Bool("json", false, "Output session details as JSON")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions show [--db <path>] [--json] <session-id>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(stderr, "error: <session-id> is required\n")
+		fs.Usage()
+		return 2
+	}
+	sessionID := strings.TrimSpace(fs.Arg(0))
+	if sessionID == "" {
+		fmt.Fprintf(stderr, "error: <session-id> must not be empty\n")
+		fs.Usage()
+		return 2
+	}
+
+	effectiveDBPath, err := resolveSessionsDBPath(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exists, err := dbFileExists(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !exists {
+		fmt.Fprintf(stderr, "error: %v: %s\n", store.ErrSessionNotFound, sessionID)
+		return 1
+	}
+
+	s, err := sqlite.Open(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+
+	sess, err := s.GetSession(ctx, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	history, err := s.LoadHistory(ctx, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	runs, err := s.ListRuns(ctx, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		runItems := make([]runJSON, 0, len(runs))
+		for _, r := range runs {
+			runItems = append(runItems, toRunJSON(r))
+		}
+		detail := sessionDetailJSON{
+			Session:      toSessionJSON(sess),
+			MessageCount: len(history),
+			Runs:         runItems,
+		}
+		if err := writeJSON(stdout, detail); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "ID:        %s\n", sess.ID)
+	if sess.Title != "" {
+		fmt.Fprintf(stdout, "Title:     %s\n", sess.Title)
+	}
+	if sess.Model != "" {
+		fmt.Fprintf(stdout, "Model:     %s\n", sess.Model)
+	}
+	if sess.WorkDir != "" {
+		fmt.Fprintf(stdout, "WorkDir:   %s\n", sess.WorkDir)
+	}
+	fmt.Fprintf(stdout, "Created:   %s\n", sess.CreatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "Updated:   %s\n", sess.UpdatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "Messages:  %d\n", len(history))
+	fmt.Fprintf(stdout, "Runs:      %d\n", len(runs))
+
+	if len(runs) > 0 {
+		fmt.Fprintln(stdout)
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "RUN_ID\tSTEPS\tSTOP_REASON\tTOKENS\tSTARTED_AT\tERROR")
+		for _, r := range runs {
+			fmt.Fprintf(tw, "%s\t%d\t%s\t%d\t%s\t%s\n",
+				r.ID,
+				r.Steps,
+				r.StopReason,
+				r.Usage.TotalTokens,
+				r.StartedAt.UTC().Format(time.RFC3339),
+				r.Error,
+			)
+		}
+		if err := tw.Flush(); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+
+	return 0
+}
+
+func runSessionsDelete(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("nano-harness sessions delete", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions delete [--db <path>] <session-id>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(stderr, "error: <session-id> is required\n")
+		fs.Usage()
+		return 2
+	}
+	sessionID := strings.TrimSpace(fs.Arg(0))
+	if sessionID == "" {
+		fmt.Fprintf(stderr, "error: <session-id> must not be empty\n")
+		fs.Usage()
+		return 2
+	}
+
+	effectiveDBPath, err := resolveSessionsDBPath(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exists, err := dbFileExists(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !exists {
+		fmt.Fprintf(stderr, "error: %v: %s\n", store.ErrSessionNotFound, sessionID)
+		return 1
+	}
+
+	s, err := sqlite.Open(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+
+	if err := s.DeleteSession(ctx, sessionID); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "Deleted session %s\n", sessionID)
+	return 0
+}
+
+func runSessionsExport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("nano-harness sessions export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	outPath := fs.String("out", "", "Write JSONL output to file path instead of stdout")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions export [--db <path>] [--out <path>] <session-id>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(stderr, "error: <session-id> is required\n")
+		fs.Usage()
+		return 2
+	}
+	sessionID := strings.TrimSpace(fs.Arg(0))
+	if sessionID == "" {
+		fmt.Fprintf(stderr, "error: <session-id> must not be empty\n")
+		fs.Usage()
+		return 2
+	}
+
+	effectiveDBPath, err := resolveSessionsDBPath(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exists, err := dbFileExists(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !exists {
+		fmt.Fprintf(stderr, "error: %v: %s\n", store.ErrSessionNotFound, sessionID)
+		return 1
+	}
+
+	s, err := sqlite.Open(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+
+	// Verify session exists before opening/creating --out file.
+	if _, err := s.GetSession(ctx, sessionID); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	target := stdout
+	var outFile *os.File
+	if p := strings.TrimSpace(*outPath); p != "" {
+		if dir := filepath.Dir(p); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+		}
+		f, err := os.Create(p)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		outFile = f
+		target = f
+	}
+
+	exportErr := store.ExportJSONL(ctx, s, sessionID, target)
+	if outFile != nil {
+		closeErr := outFile.Close()
+		if exportErr == nil && closeErr != nil {
+			exportErr = closeErr
+		}
+	}
+	if exportErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", exportErr)
+		return 1
+	}
+
+	return 0
+}
+
+func runSessionsImport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("nano-harness sessions import", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	idFlag := fs.String("id", "", "Session ID for the imported session (defaults to filename without .jsonl)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions import [--db <path>] [--id <session-id>] <path.jsonl>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(stderr, "error: <path.jsonl> is required\n")
+		fs.Usage()
+		return 2
+	}
+	jsonlPath := strings.TrimSpace(fs.Arg(0))
+	if jsonlPath == "" {
+		fmt.Fprintf(stderr, "error: <path.jsonl> must not be empty\n")
+		fs.Usage()
+		return 2
+	}
+
+	rawID := strings.TrimSpace(*idFlag)
+	if rawID == "" {
+		base := filepath.Base(jsonlPath)
+		rawID = strings.TrimSuffix(base, ".jsonl")
+	}
+	sessionID, err := validateSessionID(rawID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: invalid session ID: %v\n", err)
+		return 2
+	}
+
+	f, err := os.Open(jsonlPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = f.Close() }()
+
+	effectiveDBPath, err := resolveSessionsDBPath(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	s, err := sqlite.Open(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+
+	sess, err := store.ImportJSONL(ctx, s, sessionID, f)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "Imported session %s (%d runs)\n", sess.ID, sess.RunCount)
+	return 0
+}
+
+func toSessionJSON(s store.Session) sessionJSON {
+	return sessionJSON{
+		ID:        s.ID,
+		Title:     s.Title,
+		WorkDir:   s.WorkDir,
+		Model:     s.Model,
+		CreatedAt: s.CreatedAt.UTC(),
+		UpdatedAt: s.UpdatedAt.UTC(),
+		RunCount:  s.RunCount,
+	}
+}
+
+func toRunJSON(r store.Run) runJSON {
+	var finishedAt *time.Time
+	if r.FinishedAt != nil {
+		t := r.FinishedAt.UTC()
+		finishedAt = &t
+	}
+	return runJSON{
+		ID:         r.ID,
+		Model:      r.Model,
+		Steps:      r.Steps,
+		StopReason: r.StopReason,
+		Error:      r.Error,
+		Usage:      r.Usage,
+		StartedAt:  r.StartedAt.UTC(),
+		FinishedAt: finishedAt,
+	}
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

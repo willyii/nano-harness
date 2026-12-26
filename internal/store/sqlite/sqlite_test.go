@@ -16,6 +16,7 @@ import (
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/store"
+	"github.com/WillYii/nano-harness/internal/trace"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -782,5 +783,114 @@ func TestConcurrentRaceSafety(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Error(err)
+	}
+}
+
+func TestImportSessionDeduplicatesMessagesAndLinksParentID(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	var buf bytes.Buffer
+	t0 := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+
+	u1 := provider.NewTextMessage(provider.RoleUser, "turn 1")
+	a1 := provider.NewTextMessage(provider.RoleAssistant, "reply 1")
+	u2 := provider.NewTextMessage(provider.RoleUser, "turn 2")
+	a2 := provider.NewTextMessage(provider.RoleAssistant, "reply 2")
+
+	w1, err := trace.NewWriter(&buf, "r1")
+	if err != nil {
+		t.Fatalf("NewWriter r1: %v", err)
+	}
+	w1.Record(loop.Event{
+		Type:      loop.EventModelRequest,
+		Step:      1,
+		Timestamp: t0,
+		Request:   &provider.Request{Model: "m", Messages: []provider.Message{u1}},
+	})
+	w1.Record(loop.Event{
+		Type:      loop.EventModelResponse,
+		Step:      1,
+		Timestamp: t0.Add(time.Second),
+		Response:  &provider.Response{Model: "m", StopReason: provider.StopReasonEndTurn, Message: a1},
+	})
+	w1.Record(loop.Event{
+		Type:       loop.EventRunCompleted,
+		Step:       1,
+		Timestamp:  t0.Add(2 * time.Second),
+		StopReason: loop.StopReasonCompleted,
+	})
+	if err := w1.Close(); err != nil {
+		t.Fatalf("close w1: %v", err)
+	}
+
+	w2, err := trace.NewWriter(&buf, "r2")
+	if err != nil {
+		t.Fatalf("NewWriter r2: %v", err)
+	}
+	w2.Record(loop.Event{
+		Type:      loop.EventModelRequest,
+		Step:      1,
+		Timestamp: t0.Add(5 * time.Second),
+		Request:   &provider.Request{Model: "m", Messages: []provider.Message{u1, a1, u2}},
+	})
+	w2.Record(loop.Event{
+		Type:      loop.EventModelResponse,
+		Step:      1,
+		Timestamp: t0.Add(6 * time.Second),
+		Response:  &provider.Response{Model: "m", StopReason: provider.StopReasonEndTurn, Message: a2},
+	})
+	w2.Record(loop.Event{
+		Type:       loop.EventRunCompleted,
+		Step:       1,
+		Timestamp:  t0.Add(7 * time.Second),
+		StopReason: loop.StopReasonCompleted,
+	})
+	if err := w2.Close(); err != nil {
+		t.Fatalf("close w2: %v", err)
+	}
+
+	if _, err := store.ImportJSONL(ctx, st, "dedup-sess", bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatalf("ImportJSONL: %v", err)
+	}
+
+	rows, err := st.db.QueryContext(ctx,
+		`SELECT id, parent_id, seq, role FROM messages WHERE session_id = ? ORDER BY seq ASC`,
+		"dedup-sess",
+	)
+	if err != nil {
+		t.Fatalf("query messages: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type rowInfo struct {
+		id       int64
+		parentID sql.NullInt64
+		seq      int
+		role     string
+	}
+	var got []rowInfo
+	for rows.Next() {
+		var r rowInfo
+		if err := rows.Scan(&r.id, &r.parentID, &r.seq, &r.role); err != nil {
+			t.Fatalf("scan message: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+
+	// Must have exactly 4 deduplicated canonical messages (u1, a1, u2, a2).
+	if len(got) != 4 {
+		t.Fatalf("len(messages) = %d, want 4; got %+v", len(got), got)
+	}
+	if got[0].parentID.Valid {
+		t.Errorf("first message parent_id = %v, want NULL", got[0].parentID)
+	}
+	for i := 1; i < len(got); i++ {
+		if !got[i].parentID.Valid || got[i].parentID.Int64 != got[i-1].id {
+			t.Errorf("message[%d] parent_id = %v, want %d", i, got[i].parentID, got[i-1].id)
+		}
 	}
 }

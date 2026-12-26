@@ -19,8 +19,9 @@ import (
 )
 
 var (
-	_ store.Store     = (*Store)(nil)
-	_ store.RunWriter = (*runWriter)(nil)
+	_ store.Store           = (*Store)(nil)
+	_ store.SessionImporter = (*Store)(nil)
+	_ store.RunWriter       = (*runWriter)(nil)
 )
 
 // Store implements store.Store backed by a local SQLite database.
@@ -558,6 +559,343 @@ func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) 
 	return records, nil
 }
 
+// ImportSession persists a parsed session, its runs, deduplicated messages, and
+// events atomically within a single SQLite transaction.
+func (s *Store) ImportSession(ctx context.Context, data store.ImportedSession) (store.Session, error) {
+	sess := data.Session
+	if strings.TrimSpace(sess.ID) == "" {
+		return store.Session{}, errors.New("sqlite: import session ID must not be empty")
+	}
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = time.Now().UTC()
+	} else {
+		sess.CreatedAt = sess.CreatedAt.UTC()
+	}
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = sess.CreatedAt
+	} else {
+		sess.UpdatedAt = sess.UpdatedAt.UTC()
+	}
+	sess.RunCount = len(data.Runs)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.Session{}, fmt.Errorf("sqlite: begin import tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO sessions (id, title, workdir, model, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		sess.ID,
+		sess.Title,
+		sess.WorkDir,
+		sess.Model,
+		formatTime(sess.CreatedAt),
+		formatTime(sess.UpdatedAt),
+	)
+	if err != nil {
+		if isUniqueConstraintError(err) {
+			return store.Session{}, fmt.Errorf("%w: %s", store.ErrSessionExists, sess.ID)
+		}
+		return store.Session{}, fmt.Errorf("sqlite: insert imported session: %w", err)
+	}
+
+	runIDMap := make(map[string]string, len(data.Runs))
+	for _, r := range data.Runs {
+		origID := r.ID
+		runID := strings.TrimSpace(origID)
+		if runID == "" {
+			generated, genErr := generateID()
+			if genErr != nil {
+				return store.Session{}, fmt.Errorf("sqlite: generate imported run id: %w", genErr)
+			}
+			runID = generated
+		} else {
+			var exists int
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM runs WHERE id = ?`, runID).Scan(&exists)
+			if err == nil {
+				generated, genErr := generateID()
+				if genErr != nil {
+					return store.Session{}, fmt.Errorf("sqlite: generate remapped run id: %w", genErr)
+				}
+				runID = generated
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return store.Session{}, fmt.Errorf("sqlite: check run id %q: %w", runID, err)
+			}
+		}
+		runIDMap[origID] = runID
+
+		startedAt := r.StartedAt
+		if startedAt.IsZero() {
+			startedAt = sess.CreatedAt
+		} else {
+			startedAt = startedAt.UTC()
+		}
+
+		toolsJSON, err := encodeTools(r.Tools)
+		if err != nil {
+			return store.Session{}, fmt.Errorf("sqlite: encode imported run tools: %w", err)
+		}
+		var tempVal any
+		if r.Temperature != nil {
+			tempVal = *r.Temperature
+		}
+		var finishedVal any
+		if r.FinishedAt != nil {
+			finishedVal = formatTime(r.FinishedAt.UTC())
+		}
+
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO runs (
+			    id, session_id, model, system_prompt, tools_json, temperature, max_tokens,
+			    stop_reason, error, steps, input_tokens, output_tokens, thought_tokens, total_tokens,
+			    started_at, finished_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			runID,
+			sess.ID,
+			r.Model,
+			r.SystemPrompt,
+			toolsJSON,
+			tempVal,
+			r.MaxTokens,
+			string(r.StopReason),
+			r.Error,
+			r.Steps,
+			r.Usage.InputTokens,
+			r.Usage.OutputTokens,
+			r.Usage.ThoughtTokens,
+			r.Usage.TotalTokens,
+			formatTime(startedAt),
+			finishedVal,
+		)
+		if err != nil {
+			return store.Session{}, fmt.Errorf("sqlite: insert imported run %q: %w", runID, err)
+		}
+	}
+
+	var (
+		tracked      []trackedMessage
+		lastMsgSeq   int
+		lastMsgID    sql.NullInt64
+		pendingTools *pendingToolBatch
+		usedEventSeq = make(map[string]map[int]bool, len(data.Runs))
+		nextEventSeq = make(map[string]int, len(data.Runs))
+	)
+
+	insertMessage := func(runID string, parentID sql.NullInt64, role provider.Role, partsJSON string, ts time.Time) (int64, error) {
+		lastMsgSeq++
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO messages (session_id, run_id, parent_id, seq, role, parts_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID,
+			runID,
+			parentID,
+			lastMsgSeq,
+			string(role),
+			partsJSON,
+			formatTime(ts),
+		)
+		if err != nil {
+			return 0, fmt.Errorf("sqlite: insert imported message: %w", err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return 0, fmt.Errorf("sqlite: imported message last insert id: %w", err)
+		}
+		return id, nil
+	}
+
+	for _, ev := range data.Events {
+		runID, ok := runIDMap[ev.RunID]
+		if !ok {
+			runID = ev.RunID
+		}
+		ts := ev.Timestamp
+		if ts.IsZero() {
+			ts = sess.CreatedAt
+		} else {
+			ts = ts.UTC()
+		}
+
+		payloadJSON := "{}"
+		switch ev.Type {
+		case loop.EventModelRequest:
+			pendingTools = nil
+			var reqPayload modelRequestPayload
+			if ev.Request != nil {
+				reqPayload.Model = ev.Request.Model
+				msgIDs := make([]int64, len(ev.Request.Messages))
+				for i, msg := range ev.Request.Messages {
+					partsJSON, err := encodeParts(msg.Parts)
+					if err != nil {
+						return store.Session{}, fmt.Errorf("sqlite: encode imported request message %d: %w", i, err)
+					}
+					if i < len(tracked) && tracked[i].role == msg.Role && tracked[i].partsJSON == partsJSON {
+						msgIDs[i] = tracked[i].id
+						continue
+					}
+					var parentID sql.NullInt64
+					if i > 0 {
+						parentID = sql.NullInt64{Int64: msgIDs[i-1], Valid: true}
+					}
+					id, err := insertMessage(runID, parentID, msg.Role, partsJSON, ts)
+					if err != nil {
+						return store.Session{}, err
+					}
+					msgIDs[i] = id
+					tracked = append(tracked[:i], trackedMessage{
+						id:        id,
+						role:      msg.Role,
+						partsJSON: partsJSON,
+					})
+					lastMsgID = sql.NullInt64{Int64: id, Valid: true}
+				}
+				if len(msgIDs) > 0 {
+					tracked = tracked[:len(msgIDs)]
+					lastMsgID = sql.NullInt64{Int64: msgIDs[len(msgIDs)-1], Valid: true}
+				}
+				reqPayload.MessageIDs = msgIDs
+			}
+			b, err := json.Marshal(reqPayload)
+			if err != nil {
+				return store.Session{}, fmt.Errorf("sqlite: marshal imported model_request payload: %w", err)
+			}
+			payloadJSON = string(b)
+
+		case loop.EventModelResponse:
+			var respPayload modelResponsePayload
+			if ev.Response != nil {
+				partsJSON, err := encodeParts(ev.Response.Message.Parts)
+				if err != nil {
+					return store.Session{}, fmt.Errorf("sqlite: encode imported response message: %w", err)
+				}
+				msgID, err := insertMessage(runID, lastMsgID, ev.Response.Message.Role, partsJSON, ts)
+				if err != nil {
+					return store.Session{}, err
+				}
+				lastMsgID = sql.NullInt64{Int64: msgID, Valid: true}
+				tracked = append(tracked, trackedMessage{
+					id:        msgID,
+					role:      ev.Response.Message.Role,
+					partsJSON: partsJSON,
+				})
+				respPayload = modelResponsePayload{
+					MessageID:  msgID,
+					StopReason: ev.Response.StopReason,
+					Usage:      ev.Response.Usage,
+					Model:      ev.Response.Model,
+				}
+				if calls := ev.Response.Message.ToolCalls(); len(calls) > 0 {
+					pendingTools = &pendingToolBatch{
+						expected: calls,
+						results:  make([]*provider.ToolResult, len(calls)),
+					}
+				} else {
+					pendingTools = nil
+				}
+			}
+			b, err := json.Marshal(respPayload)
+			if err != nil {
+				return store.Session{}, fmt.Errorf("sqlite: marshal imported model_response payload: %w", err)
+			}
+			payloadJSON = string(b)
+
+		case loop.EventToolCallStart:
+			b, err := json.Marshal(toolCallStartPayload{ToolCall: ev.ToolCall})
+			if err != nil {
+				return store.Session{}, fmt.Errorf("sqlite: marshal imported tool_call_start payload: %w", err)
+			}
+			payloadJSON = string(b)
+
+		case loop.EventToolCallResult:
+			b, err := json.Marshal(toolCallResultPayload{ToolResult: ev.ToolResult})
+			if err != nil {
+				return store.Session{}, fmt.Errorf("sqlite: marshal imported tool_call_result payload: %w", err)
+			}
+			payloadJSON = string(b)
+
+		case loop.EventRunCompleted:
+			b, err := json.Marshal(runCompletedPayload{
+				StopReason: ev.StopReason,
+				Error:      ev.Error,
+			})
+			if err != nil {
+				return store.Session{}, fmt.Errorf("sqlite: marshal imported run_completed payload: %w", err)
+			}
+			payloadJSON = string(b)
+		}
+
+		used := usedEventSeq[runID]
+		if used == nil {
+			used = make(map[int]bool)
+			usedEventSeq[runID] = used
+		}
+		seq := ev.Seq
+		if seq <= 0 || used[seq] {
+			seq = nextEventSeq[runID] + 1
+			for used[seq] {
+				seq++
+			}
+		}
+		used[seq] = true
+		if seq > nextEventSeq[runID] {
+			nextEventSeq[runID] = seq
+		}
+
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO events (session_id, run_id, seq, step, type, timestamp, payload_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID,
+			runID,
+			seq,
+			ev.Step,
+			string(ev.Type),
+			formatTime(ts),
+			payloadJSON,
+		)
+		if err != nil {
+			return store.Session{}, fmt.Errorf("sqlite: insert imported event %s: %w", ev.Type, err)
+		}
+
+		if ev.Type == loop.EventToolCallResult && ev.ToolResult != nil && pendingTools != nil {
+			slot := matchPendingToolSlot(pendingTools, *ev.ToolResult)
+			if slot != -1 {
+				resCopy := *ev.ToolResult
+				pendingTools.results[slot] = &resCopy
+				pendingTools.received++
+				if pendingTools.received == len(pendingTools.expected) {
+					ordered := make([]provider.ToolResult, len(pendingTools.results))
+					for i, r := range pendingTools.results {
+						ordered[i] = *r
+					}
+					toolMsg := provider.NewToolResultMessage(ordered...)
+					partsJSON, err := encodeParts(toolMsg.Parts)
+					if err != nil {
+						return store.Session{}, fmt.Errorf("sqlite: encode imported tool result message: %w", err)
+					}
+					msgID, err := insertMessage(runID, lastMsgID, toolMsg.Role, partsJSON, ts)
+					if err != nil {
+						return store.Session{}, err
+					}
+					lastMsgID = sql.NullInt64{Int64: msgID, Valid: true}
+					tracked = append(tracked, trackedMessage{
+						id:        msgID,
+						role:      toolMsg.Role,
+						partsJSON: partsJSON,
+					})
+					pendingTools = nil
+				}
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return store.Session{}, fmt.Errorf("sqlite: commit import tx: %w", err)
+	}
+	return sess, nil
+}
+
 func (s *Store) ensureSessionExists(ctx context.Context, sessionID string) error {
 	var exists int
 	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists)
@@ -845,31 +1183,7 @@ func (w *runWriter) resolveRequestMessageIDsLocked(ctx context.Context, msgs []p
 
 func (w *runWriter) recordToolResultLocked(ctx context.Context, res provider.ToolResult, ts time.Time) error {
 	batch := w.pendingTools
-	slot := -1
-	if res.CallID != "" {
-		for i, call := range batch.expected {
-			if batch.results[i] == nil && call.ID == res.CallID {
-				slot = i
-				break
-			}
-		}
-	}
-	if slot == -1 {
-		for i, call := range batch.expected {
-			if batch.results[i] == nil && call.Name == res.Name {
-				slot = i
-				break
-			}
-		}
-	}
-	if slot == -1 {
-		for i := range batch.results {
-			if batch.results[i] == nil {
-				slot = i
-				break
-			}
-		}
-	}
+	slot := matchPendingToolSlot(batch, res)
 	if slot == -1 {
 		return nil
 	}
@@ -890,6 +1204,27 @@ func (w *runWriter) recordToolResultLocked(ctx context.Context, res provider.Too
 		w.pendingTools = nil
 	}
 	return nil
+}
+
+func matchPendingToolSlot(batch *pendingToolBatch, res provider.ToolResult) int {
+	if res.CallID != "" {
+		for i, call := range batch.expected {
+			if batch.results[i] == nil && call.ID == res.CallID {
+				return i
+			}
+		}
+	}
+	for i, call := range batch.expected {
+		if batch.results[i] == nil && call.Name == res.Name {
+			return i
+		}
+	}
+	for i := range batch.results {
+		if batch.results[i] == nil {
+			return i
+		}
+	}
+	return -1
 }
 
 func (w *runWriter) appendMessageLocked(ctx context.Context, msg provider.Message, ts time.Time) (int64, error) {

@@ -1,6 +1,6 @@
 # RFC-0012: Session CLI Management & JSONL Interop
 
-- **Status**: Draft
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
@@ -91,18 +91,25 @@ func ImportJSONL(ctx context.Context, s Store, sessionID string, r io.Reader) (S
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits `0` with zero warnings.
-- [ ] `go test -race -count=1 ./...` passes completely offline.
-- [ ] Round-trip JSONL interoperability test verifies:
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits `0` with zero warnings.
+- [x] `go test -race -count=1 ./...` passes completely offline.
+- [x] Round-trip JSONL interoperability test verifies:
   1. `sessions import` loads an existing multi-run `RFC-0005` `.jsonl` trace (including `PartThought`, `ThoughtSignature`, and tool calls) into SQLite.
   2. `sessions export <id>` produces valid `SchemaVersion = 1` JSONL whose `trace.LoadHistoryFromReader` output equals `store.LoadHistory(ctx, id)` verbatim.
-- [ ] CLI smoke checks pass for `sessions list`, `sessions show <id>`, `sessions export <id> | jq`, `sessions import`, and `sessions delete <id>`.
+- [x] CLI smoke checks pass for `sessions list`, `sessions show <id>`, `sessions export <id> | jq`, `sessions import`, and `sessions delete <id>`.
 
 ## 8. Open Questions
 
-- [ ] Should `sessions list` avoid creating the SQLite DB file if it does not exist yet (printing `No sessions found.` cleanly)? *(Proposed: yes — read-only inspection should not leave empty DB files behind.)*
+- [x] Should `sessions list` avoid creating the SQLite DB file if it does not exist yet (printing `No sessions found.` cleanly)? *(Resolved: yes — read-only inspection does not create empty DB files.)*
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Key files added/modified**:
+  - `internal/store/interop.go` & `internal/store/interop_test.go`: Added `ExportJSONL`, `ImportJSONL`, `ImportedSession`, and optional `SessionImporter` interface for driver-agnostic JSONL interoperability using `bufio.Reader` (no 64 KiB line limit), line-numbered parse/schema validation, and RFC-0005 `SchemaVersion = 1` export.
+  - `internal/store/sqlite/sqlite.go` & `internal/store/sqlite/sqlite_test.go`: Implemented `(*Store).ImportSession` inside a single atomic SQLite transaction with `ErrSessionExists` guard, prefix-based canonical message deduplication with linear `parent_id` chains, and collision-safe `run_id` remapping.
+  - `cmd/nano-harness/main.go`, `cmd/nano-harness/sessions.go`, & `cmd/nano-harness/sessions_test.go`: Added stdlib `flag.FlagSet` + `text/tabwriter` dispatch for `sessions list|show|delete|export|import` with `--json` support, clean non-existent DB handling (no empty DB creation on read-only/delete/export commands), exit code `2` on usage errors, and end-to-end CLI integration tests.
+  - `README.md`: Documented `sessions` subcommands and `jq` export pipe usage.
+- **Verification**: Independently verified via `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...` (all 9 packages passing offline), lossless multi-run JSONL round-trip tests (preserving `PartThought`, `ThoughtSignature`, and tool calls/results), and CLI binary smoke checks including `sessions export <id> | jq`.
+- **Minor follow-up notes**:
+  - `validateSessionID` currently permits IDs containing `/` or ending in `.jsonl`, which `nano-harness --session` routes to legacy JSONL mode; consider tightening session ID validation if stricter SQLite ID rules are desired.

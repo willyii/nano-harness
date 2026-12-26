@@ -64,6 +64,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFactory) int {
+	if len(args) > 0 && args[0] == "sessions" {
+		return runSessions(args[1:], stdout, stderr)
+	}
+
 	fs := flag.NewFlagSet("nano-harness", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -80,7 +84,8 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
 
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n\n")
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n")
+		fmt.Fprintf(fs.Output(), "       nano-harness sessions <list|show|delete|export|import> [flags]\n\n")
 		fmt.Fprintf(fs.Output(), "A minimal, hackable AI agent harness.\n\n")
 		fmt.Fprintf(fs.Output(), "Flags:\n")
 		fs.PrintDefaults()
