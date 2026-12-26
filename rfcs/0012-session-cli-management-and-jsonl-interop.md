@@ -4,6 +4,7 @@
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
+- **Depends on**: [RFC-0011](./0011-session-store-and-sqlite-backend.md)
 - **Supersedes / Superseded by**: Split from [RFC-0007](./0007-session-storage-and-database.md) (Part 2 of 2; depends on [RFC-0011](./0011-session-store-and-sqlite-backend.md))
 
 ## 1. Summary

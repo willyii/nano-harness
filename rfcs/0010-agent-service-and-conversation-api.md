@@ -4,7 +4,7 @@
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
-- **Depends on**: [RFC-0007](./0007-session-storage-and-database.md) (Session Storage Abstraction & Database Backend)
+- **Depends on**: [RFC-0011](./0011-session-store-and-sqlite-backend.md) (Session Store Interface & SQLite Backend, split from [RFC-0007](./0007-session-storage-and-database.md))
 - **Supersedes / Superseded by**: None
 
 ## 1. Summary

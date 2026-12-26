@@ -12,13 +12,16 @@ Turn an `Approved` RFC into clean, tested code while keeping the codebase and RF
 
 ## Steps
 
-1. **Verify the Approval Gate**
-   - Read the target RFC in `rfcs/NNNN-*.md`.
-   - Check its `Status` field.
-   - If `Status` is **not** `Approved` (e.g., `Draft`, `Rejected`, `Superseded`), **stop immediately** and ask the user to review and approve the RFC before writing code.
+1. **Verify the Approval & Dependency Gates**
+   - Read the target RFC's metadata header (and full body once gates pass).
+   - **Approval Gate**: Check its `Status` field. If `Status` is **not** `Approved` (e.g., `Draft`, `Rejected`, `Superseded`), **stop immediately** and ask the user to review and approve the RFC before writing code.
+   - **Dependency Gate (Header-Only Check)**: Inspect the target RFC's `Depends on` field (hard blocking prerequisites).
+     - To conserve context, read **only the header lines** (first ~15 lines: `Status`, `Depends on`, `Supersedes / Superseded by`) of each prerequisite RFC — do **not** load full prerequisite RFC bodies during this gate check.
+     - If a prerequisite's header indicates it was split (`Split into ...`), recursively check the headers of the linked child RFCs rather than trusting the parent RFC's `Status` alone.
+     - If any hard prerequisite is **not** `Implemented`, **stop immediately**, report the unfinished prerequisite RFC(s) to the user, and do not write code.
 
 2. **Load Project Context**
-   - Read `AGENTS.md`, any prerequisite RFCs referenced by this RFC, and the relevant files in the repository.
+   - Read `AGENTS.md`, the full target RFC, and only the relevant codebase files (plus full text of direct prerequisite RFCs only when needed for interface contracts).
 
 3. **Execute via Swarm**
    - Always orchestrate RFC implementation using the `swarm` tool (first read the `swarm_pane` skill and write `plan.json` so the Swarm UI Overview stays up to date).

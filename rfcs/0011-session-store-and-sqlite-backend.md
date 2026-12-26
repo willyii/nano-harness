@@ -1,9 +1,10 @@
 # RFC-0011: Session Store Interface & SQLite Backend
 
-- **Status**: Draft
+- **Status**: Approved
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
+- **Depends on**: [RFC-0006](./0006-conversation-sessions-and-resume.md)
 - **Supersedes / Superseded by**: Split from [RFC-0007](./0007-session-storage-and-database.md) (Part 1 of 2; see [RFC-0012](./0012-session-cli-management-and-jsonl-interop.md) for CLI management & JSONL interop)
 
 ## 1. Summary
@@ -274,7 +275,7 @@ See [RFC-0007](./0007-session-storage-and-database.md) Section 5 for the full st
 
 ## 8. Open Questions
 
-- [ ] Should session IDs be validated with a simple character rule (e.g., non-empty, no path separators, max 128 chars, trimmed) to avoid accidental whitespace/control characters? *(Proposed: yes, reject empty/whitespace-only/control-char IDs with exit code `2`.)*
+- [x] Should session IDs be validated with a simple character rule (e.g., non-empty, no path separators, max 128 chars, trimmed) to avoid accidental whitespace/control characters? *(Decision: yes — trim whitespace and reject empty/whitespace-only, path separators, control characters, or >128 chars with exit code `2`.)*
 
 ## 9. Implementation Notes
 

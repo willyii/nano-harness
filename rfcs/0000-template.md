@@ -4,6 +4,7 @@
 - **Author**: <Name / Agent>
 - **Created**: YYYY-MM-DD
 - **Updated**: YYYY-MM-DD
+- **Depends on**: None <!-- Hard blocking prerequisite RFCs only (e.g., [RFC-0011](./0011-...md)); put soft/related refs in the body -->
 - **Supersedes / Superseded by**: None
 
 ## 1. Summary
