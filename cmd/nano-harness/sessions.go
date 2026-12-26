@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/WillYii/nano-harness/internal/compact"
 	"github.com/WillYii/nano-harness/internal/config"
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
@@ -46,10 +48,36 @@ type runJSON struct {
 	FinishedAt *time.Time      `json:"finished_at,omitempty"`
 }
 
+type compactionJSON struct {
+	ID                 int64     `json:"id"`
+	ParentCompactionID int64     `json:"parent_compaction_id,omitempty"`
+	ThroughMessageID   int64     `json:"through_message_id"`
+	Strategy           string    `json:"strategy"`
+	Model              string    `json:"model,omitempty"`
+	MetadataJSON       string    `json:"metadata_json,omitempty"`
+	TokensBefore       int       `json:"tokens_before"`
+	TokensAfter        int       `json:"tokens_after"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
+type compactResultJSON struct {
+	SessionID          string `json:"session_id"`
+	CompactionID       int64  `json:"compaction_id,omitempty"`
+	ParentCompactionID int64  `json:"parent_compaction_id,omitempty"`
+	Strategy           string `json:"strategy"`
+	ThroughMessageID   int64  `json:"through_message_id,omitempty"`
+	PrunedToolResults  int    `json:"pruned_tool_results"`
+	TokensBefore       int    `json:"tokens_before"`
+	TokensAfter        int    `json:"tokens_after"`
+	Compacted          bool   `json:"compacted"`
+	DryRun             bool   `json:"dry_run,omitempty"`
+}
+
 type sessionDetailJSON struct {
-	Session      sessionJSON `json:"session"`
-	MessageCount int         `json:"message_count"`
-	Runs         []runJSON   `json:"runs"`
+	Session      sessionJSON      `json:"session"`
+	MessageCount int              `json:"message_count"`
+	Compactions  []compactionJSON `json:"compactions"`
+	Runs         []runJSON        `json:"runs"`
 }
 
 func runSessions(args []string, stdout, stderr io.Writer) int {
@@ -66,6 +94,8 @@ func runSessions(args []string, stdout, stderr io.Writer) int {
 		return runSessionsList(args[1:], stdout, stderr)
 	case "show":
 		return runSessionsShow(args[1:], stdout, stderr)
+	case "compact":
+		return runSessionsCompact(args[1:], stdout, stderr)
 	case "delete":
 		return runSessionsDelete(args[1:], stdout, stderr)
 	case "export":
@@ -83,11 +113,12 @@ func printSessionsUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: nano-harness sessions <subcommand> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  list   [--db <path>] [--limit N] [--workdir <dir>] [--json]")
-	fmt.Fprintln(w, "  show   [--db <path>] [--json] <session-id>")
-	fmt.Fprintln(w, "  delete [--db <path>] <session-id>")
-	fmt.Fprintln(w, "  export [--db <path>] [--out <path>] <session-id>")
-	fmt.Fprintln(w, "  import [--db <path>] [--id <session-id>] <path.jsonl>")
+	fmt.Fprintln(w, "  list    [--db <path>] [--limit N] [--workdir <dir>] [--json]")
+	fmt.Fprintln(w, "  show    [--db <path>] [--json] <session-id>")
+	fmt.Fprintln(w, "  compact [--db <path>] [--keep-turns N] [--max-tool-bytes N] [--dry-run] [--json] <session-id>")
+	fmt.Fprintln(w, "  delete  [--db <path>] <session-id>")
+	fmt.Fprintln(w, "  export  [--db <path>] [--out <path>] <session-id>")
+	fmt.Fprintln(w, "  import  [--db <path>] [--id <session-id>] <path.jsonl>")
 }
 
 func resolveSessionsDBPath(dbFlag string) (string, error) {
@@ -291,15 +322,25 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	compactions, err := s.ListCompactions(ctx, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 
 	if *asJSON {
 		runItems := make([]runJSON, 0, len(runs))
 		for _, r := range runs {
 			runItems = append(runItems, toRunJSON(r))
 		}
+		compItems := make([]compactionJSON, 0, len(compactions))
+		for _, c := range compactions {
+			compItems = append(compItems, toCompactionJSON(c))
+		}
 		detail := sessionDetailJSON{
 			Session:      toSessionJSON(sess),
 			MessageCount: len(history),
+			Compactions:  compItems,
 			Runs:         runItems,
 		}
 		if err := writeJSON(stdout, detail); err != nil {
@@ -323,6 +364,20 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Updated:   %s\n", sess.UpdatedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Messages:  %d\n", len(history))
 	fmt.Fprintf(stdout, "Runs:      %d\n", len(runs))
+	if len(compactions) == 0 {
+		fmt.Fprintf(stdout, "Compactions: 0\n")
+	} else {
+		latest := compactions[len(compactions)-1]
+		saved := latest.TokensBefore - latest.TokensAfter
+		fmt.Fprintf(stdout, "Compactions: %d (latest: strategy=%s, through_message_id=%d, tokens=%d -> %d, saved=%d)\n",
+			len(compactions),
+			latest.Strategy,
+			latest.ThroughMessageID,
+			latest.TokensBefore,
+			latest.TokensAfter,
+			saved,
+		)
+	}
 
 	if len(runs) > 0 {
 		fmt.Fprintln(stdout)
@@ -345,6 +400,224 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 	}
 
 	return 0
+}
+
+func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("nano-harness sessions compact", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	keepTurns := fs.Int("keep-turns", compact.DefaultKeepTurns, "Number of recent user turns to keep verbatim")
+	maxToolBytes := fs.Int("max-tool-bytes", compact.DefaultMaxToolBytes, "Maximum serialized tool output bytes before pruning")
+	dryRun := fs.Bool("dry-run", false, "Compute and print compaction plan without writing to SQLite")
+	asJSON := fs.Bool("json", false, "Output compaction result as JSON")
+
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions compact [--db <path>] [--keep-turns N] [--max-tool-bytes N] [--dry-run] [--json] <session-id>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(stderr, "error: <session-id> is required\n")
+		fs.Usage()
+		return 2
+	}
+	sessionID := strings.TrimSpace(fs.Arg(0))
+	if sessionID == "" {
+		fmt.Fprintf(stderr, "error: <session-id> must not be empty\n")
+		fs.Usage()
+		return 2
+	}
+	if *keepTurns < 0 {
+		fmt.Fprintf(stderr, "error: --keep-turns must be >= 0\n")
+		return 2
+	}
+	if *maxToolBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-tool-bytes must be > 0\n")
+		return 2
+	}
+
+	effectiveDBPath, err := resolveSessionsDBPath(*dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	exists, err := dbFileExists(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !exists {
+		fmt.Fprintf(stderr, "error: %v: %s\n", store.ErrSessionNotFound, sessionID)
+		return 1
+	}
+
+	s, err := sqlite.Open(effectiveDBPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+
+	rawMsgs, err := s.ListMessages(ctx, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	activeCtx, err := s.LoadActiveContext(ctx, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	plan, err := compact.PruneToolOutputs(rawMsgs, compact.PruneOptions{
+		KeepTurns:    *keepTurns,
+		MaxToolBytes: *maxToolBytes,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	tokensBefore := compact.EstimateMessagesTokens(activeCtx.Messages)
+	newlyPruned := 0
+	if plan.PrunedCount > 0 && plan.ThroughMessageID > 0 {
+		if activeCtx.Compaction == nil {
+			newlyPruned = plan.PrunedCount
+		} else {
+			newlyPruned = countNewlyPrunedToolResults(activeCtx.Messages, plan.Messages)
+		}
+	}
+
+	if newlyPruned == 0 {
+		if *asJSON {
+			if err := writeJSON(stdout, compactResultJSON{
+				SessionID:    sessionID,
+				Strategy:     store.CompactionStrategyToolPrune,
+				TokensBefore: tokensBefore,
+				TokensAfter:  tokensBefore,
+				Compacted:    false,
+				DryRun:       *dryRun,
+			}); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Fprintln(stdout, "Nothing to compact.")
+		return 0
+	}
+
+	tokensAfter := plan.TokensAfter
+	var parentID int64
+	if activeCtx.Compaction != nil {
+		parentID = activeCtx.Compaction.ID
+	}
+
+	var compactionID int64
+	if !*dryRun {
+		saved, err := s.SaveCompaction(ctx, store.Compaction{
+			SessionID:          sessionID,
+			ParentCompactionID: parentID,
+			ThroughMessageID:   plan.ThroughMessageID,
+			Strategy:           store.CompactionStrategyToolPrune,
+			MetadataJSON:       plan.MetadataJSON,
+			TokensBefore:       tokensBefore,
+			TokensAfter:        tokensAfter,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		compactionID = saved.ID
+	}
+
+	if *asJSON {
+		if err := writeJSON(stdout, compactResultJSON{
+			SessionID:          sessionID,
+			CompactionID:       compactionID,
+			ParentCompactionID: parentID,
+			Strategy:           store.CompactionStrategyToolPrune,
+			ThroughMessageID:   plan.ThroughMessageID,
+			PrunedToolResults:  newlyPruned,
+			TokensBefore:       tokensBefore,
+			TokensAfter:        tokensAfter,
+			Compacted:          !*dryRun,
+			DryRun:             *dryRun,
+		}); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *dryRun {
+		fmt.Fprintf(stdout, "Dry run: would compact session %s (strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
+			sessionID,
+			store.CompactionStrategyToolPrune,
+			plan.ThroughMessageID,
+			newlyPruned,
+			tokensBefore,
+			tokensAfter,
+		)
+	} else {
+		fmt.Fprintf(stdout, "Compacted session %s (id=%d, strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
+			sessionID,
+			compactionID,
+			store.CompactionStrategyToolPrune,
+			plan.ThroughMessageID,
+			newlyPruned,
+			tokensBefore,
+			tokensAfter,
+		)
+	}
+	return 0
+}
+
+func countNewlyPrunedToolResults(before, after []provider.Message) int {
+	if len(before) != len(after) {
+		return 0
+	}
+	count := 0
+	for i := range before {
+		if len(before[i].Parts) != len(after[i].Parts) {
+			continue
+		}
+		for j := range before[i].Parts {
+			bp := before[i].Parts[j]
+			ap := after[i].Parts[j]
+			if bp.Kind == provider.PartToolResult && ap.Kind == provider.PartToolResult && bp.ToolResult != nil && ap.ToolResult != nil {
+				if ap.ToolResult.Content["pruned"] == true && !reflect.DeepEqual(bp.ToolResult.Content, ap.ToolResult.Content) {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
+func toCompactionJSON(c store.Compaction) compactionJSON {
+	return compactionJSON{
+		ID:                 c.ID,
+		ParentCompactionID: c.ParentCompactionID,
+		ThroughMessageID:   c.ThroughMessageID,
+		Strategy:           c.Strategy,
+		Model:              c.Model,
+		MetadataJSON:       c.MetadataJSON,
+		TokensBefore:       c.TokensBefore,
+		TokensAfter:        c.TokensAfter,
+		CreatedAt:          c.CreatedAt.UTC(),
+	}
 }
 
 func runSessionsDelete(args []string, stdout, stderr io.Writer) int {

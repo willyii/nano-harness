@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WillYii/nano-harness/internal/compact"
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/store"
@@ -210,6 +211,157 @@ func (s *Store) LoadHistory(ctx context.Context, sessionID string) ([]provider.M
 	return msgs, nil
 }
 
+// ListMessages returns the active raw message chain with DB IDs (after
+// RFC-0011 crash-safe tail rollback).
+func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]store.StoredMessage, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+	return loadActiveStoredMessages(ctx, s.db, sessionID)
+}
+
+// LoadActiveContext loads the active raw chain (after RFC-0011 crash-safe tail
+// rollback), selects the deepest compaction whose through_message_id is on the
+// surviving chain, and projects the model-ready Messages.
+func (s *Store) LoadActiveContext(ctx context.Context, sessionID string) (store.ActiveContext, error) {
+	rawMsgs, err := s.ListMessages(ctx, sessionID)
+	if err != nil {
+		return store.ActiveContext{}, err
+	}
+
+	var lastRole provider.Role
+	if len(rawMsgs) > 0 {
+		lastRole = rawMsgs[len(rawMsgs)-1].Message.Role
+	}
+
+	compactions, err := listCompactions(ctx, s.db, sessionID)
+	if err != nil {
+		return store.ActiveContext{}, err
+	}
+
+	indexByID := make(map[int64]int, len(rawMsgs))
+	for i, m := range rawMsgs {
+		indexByID[m.ID] = i
+	}
+
+	chosen, throughIdx, found := selectDeepestCompaction(compactions, indexByID)
+	if !found {
+		msgs := make([]provider.Message, len(rawMsgs))
+		for i, m := range rawMsgs {
+			msgs[i] = m.Message
+		}
+		return store.ActiveContext{
+			Messages:     msgs,
+			Compaction:   nil,
+			TailMessages: rawMsgs,
+			RawCount:     len(rawMsgs),
+			LastRawRole:  lastRole,
+		}, nil
+	}
+
+	projected, err := projectCompactedMessages(rawMsgs, chosen)
+	if err != nil {
+		return store.ActiveContext{}, err
+	}
+
+	chosenCopy := chosen
+	tail := make([]store.StoredMessage, len(rawMsgs)-(throughIdx+1))
+	copy(tail, rawMsgs[throughIdx+1:])
+
+	return store.ActiveContext{
+		Messages:     projected,
+		Compaction:   &chosenCopy,
+		TailMessages: tail,
+		RawCount:     len(rawMsgs),
+		LastRawRole:  lastRole,
+	}, nil
+}
+
+// SaveCompaction validates that through_message_id belongs to session_id and
+// persists a non-destructive compaction checkpoint.
+func (s *Store) SaveCompaction(ctx context.Context, c store.Compaction) (store.Compaction, error) {
+	if err := s.ensureSessionExists(ctx, c.SessionID); err != nil {
+		return store.Compaction{}, err
+	}
+	if c.ThroughMessageID <= 0 {
+		return store.Compaction{}, errors.New("sqlite: through_message_id must be > 0")
+	}
+	if strings.TrimSpace(c.Strategy) == "" {
+		return store.Compaction{}, errors.New("sqlite: compaction strategy must not be empty")
+	}
+
+	var msgExists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM messages WHERE id = ? AND session_id = ?`,
+		c.ThroughMessageID, c.SessionID,
+	).Scan(&msgExists)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.Compaction{}, fmt.Errorf("sqlite: through_message_id %d does not belong to session %q", c.ThroughMessageID, c.SessionID)
+		}
+		return store.Compaction{}, fmt.Errorf("sqlite: validate through_message_id: %w", err)
+	}
+
+	var parentVal sql.NullInt64
+	if c.ParentCompactionID > 0 {
+		var parentExists int
+		err := s.db.QueryRowContext(ctx,
+			`SELECT 1 FROM compactions WHERE id = ? AND session_id = ?`,
+			c.ParentCompactionID, c.SessionID,
+		).Scan(&parentExists)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.Compaction{}, fmt.Errorf("sqlite: parent_compaction_id %d does not belong to session %q", c.ParentCompactionID, c.SessionID)
+			}
+			return store.Compaction{}, fmt.Errorf("sqlite: validate parent_compaction_id: %w", err)
+		}
+		parentVal = sql.NullInt64{Int64: c.ParentCompactionID, Valid: true}
+	}
+
+	if strings.TrimSpace(c.MetadataJSON) == "" {
+		c.MetadataJSON = "{}"
+	}
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = time.Now().UTC()
+	} else {
+		c.CreatedAt = c.CreatedAt.UTC()
+	}
+
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO compactions (
+		    session_id, parent_compaction_id, through_message_id, strategy,
+		    summary_text, model, metadata_json, tokens_before, tokens_after, created_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.SessionID,
+		parentVal,
+		c.ThroughMessageID,
+		c.Strategy,
+		c.SummaryText,
+		c.Model,
+		c.MetadataJSON,
+		c.TokensBefore,
+		c.TokensAfter,
+		formatTime(c.CreatedAt),
+	)
+	if err != nil {
+		return store.Compaction{}, fmt.Errorf("sqlite: insert compaction: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return store.Compaction{}, fmt.Errorf("sqlite: compaction last insert id: %w", err)
+	}
+	c.ID = id
+	return c, nil
+}
+
+// ListCompactions returns all compactions for a session ordered by id ASC.
+func (s *Store) ListCompactions(ctx context.Context, sessionID string) ([]store.Compaction, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+	return listCompactions(ctx, s.db, sessionID)
+}
+
 // BeginRun opens a RunWriter for recording a single Runner.Run execution.
 func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, initialMessages []provider.Message) (store.RunWriter, error) {
 	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
@@ -283,6 +435,39 @@ func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, i
 		return nil, err
 	}
 
+	var activeCompactionID int64
+	if len(tracked) > 0 {
+		compactions, err := listCompactions(ctx, tx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		indexByID := make(map[int64]int, len(tracked))
+		for i, tm := range tracked {
+			indexByID[tm.id] = i
+		}
+		if chosen, throughIdx, found := selectDeepestCompaction(compactions, indexByID); found {
+			activeCompactionID = chosen.ID
+			if chosen.Strategy == store.CompactionStrategyToolPrune {
+				meta, err := compact.DecodeToolPruneMetadata(chosen.MetadataJSON)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: decode compaction %d metadata: %w", chosen.ID, err)
+				}
+				for i := 0; i <= throughIdx; i++ {
+					msg, err := decodeMessage(tracked[i].role, tracked[i].partsJSON)
+					if err != nil {
+						return nil, fmt.Errorf("sqlite: decode message %d for compaction projection: %w", tracked[i].id, err)
+					}
+					prunedMsg, _ := compact.PruneMessage(msg, meta.MaxToolBytes)
+					prunedJSON, err := encodeParts(prunedMsg.Parts)
+					if err != nil {
+						return nil, fmt.Errorf("sqlite: encode pruned message %d: %w", tracked[i].id, err)
+					}
+					tracked[i].partsJSON = prunedJSON
+				}
+			}
+		}
+	}
+
 	var parentID sql.NullInt64
 	if len(tracked) > 0 {
 		parentID = sql.NullInt64{Int64: tracked[len(tracked)-1].id, Valid: true}
@@ -326,12 +511,13 @@ func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, i
 	}
 
 	return &runWriter{
-		store:      s,
-		sessionID:  sessionID,
-		run:        run,
-		lastMsgSeq: lastSeq,
-		lastMsgID:  parentID,
-		tracked:    tracked,
+		store:        s,
+		sessionID:    sessionID,
+		run:          run,
+		compactionID: activeCompactionID,
+		lastMsgSeq:   lastSeq,
+		lastMsgID:    parentID,
+		tracked:      tracked,
 	}, nil
 }
 
@@ -423,6 +609,15 @@ func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) 
 	}
 	_ = msgRows.Close()
 
+	compactions, err := listCompactions(ctx, s.db, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	compactionsByID := make(map[int64]store.Compaction, len(compactions))
+	for _, c := range compactions {
+		compactionsByID[c.ID] = c
+	}
+
 	var (
 		evRows *sql.Rows
 	)
@@ -493,8 +688,32 @@ func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) 
 				req.Tools = tools
 			}
 			if len(p.MessageIDs) > 0 {
+				var (
+					applyPrune   bool
+					maxToolBytes int
+					throughIdx   = -1
+				)
+				if p.CompactionID > 0 {
+					if comp, ok := compactionsByID[p.CompactionID]; ok && comp.Strategy == store.CompactionStrategyToolPrune {
+						meta, err := compact.DecodeToolPruneMetadata(comp.MetadataJSON)
+						if err != nil {
+							return nil, fmt.Errorf("sqlite: decode compaction %d metadata: %w", comp.ID, err)
+						}
+						for idx, mid := range p.MessageIDs {
+							if mid == comp.ThroughMessageID {
+								throughIdx = idx
+								break
+							}
+						}
+						if throughIdx >= 0 {
+							applyPrune = true
+							maxToolBytes = meta.MaxToolBytes
+						}
+					}
+				}
+
 				req.Messages = make([]provider.Message, 0, len(p.MessageIDs))
-				for _, mid := range p.MessageIDs {
+				for i, mid := range p.MessageIDs {
 					raw, ok := msgsByID[mid]
 					if !ok {
 						return nil, fmt.Errorf("sqlite: missing message id %d for event seq %d", mid, rec.Seq)
@@ -502,6 +721,9 @@ func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) 
 					msg, err := decodeMessage(raw.role, raw.partsJSON)
 					if err != nil {
 						return nil, fmt.Errorf("sqlite: decode message %d: %w", mid, err)
+					}
+					if applyPrune && i <= throughIdx {
+						msg, _ = compact.PruneMessage(msg, maxToolBytes)
 					}
 					req.Messages = append(req.Messages, msg)
 				}
@@ -946,6 +1168,7 @@ type runWriter struct {
 	store           *Store
 	sessionID       string
 	run             store.Run
+	compactionID    int64
 	runMetaCaptured bool
 	lastMsgSeq      int
 	lastMsgID       sql.NullInt64
@@ -1007,6 +1230,7 @@ func (w *runWriter) recordLocked(ev loop.Event, ts time.Time) error {
 				return err
 			}
 			reqPayload.MessageIDs = msgIDs
+			reqPayload.CompactionID = w.compactionID
 		}
 		b, err := json.Marshal(reqPayload)
 		if err != nil {
@@ -1336,8 +1560,9 @@ func (w *runWriter) Finish(ctx context.Context, res loop.Result, runErr error) e
 // --- JSON payload types & helpers ---
 
 type modelRequestPayload struct {
-	Model      string  `json:"model,omitempty"`
-	MessageIDs []int64 `json:"message_ids"`
+	Model        string  `json:"model,omitempty"`
+	MessageIDs   []int64 `json:"message_ids"`
+	CompactionID int64   `json:"compaction_id,omitempty"`
 }
 
 type modelResponsePayload struct {
@@ -1448,6 +1673,196 @@ func loadActiveMessages(ctx context.Context, q rowQuerier, sessionID string) ([]
 	}
 	slices.Reverse(chain)
 	return chain, maxSeq, nil
+}
+
+func loadActiveStoredMessages(ctx context.Context, q rowQuerier, sessionID string) ([]store.StoredMessage, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, run_id, parent_id, seq, role, parts_json, created_at
+		 FROM messages
+		 WHERE session_id = ?
+		 ORDER BY seq ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: load stored messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type msgRow struct {
+		id        int64
+		runID     sql.NullString
+		parentID  sql.NullInt64
+		seq       int
+		role      provider.Role
+		partsJSON string
+		createdAt string
+	}
+
+	byID := make(map[int64]msgRow)
+	var (
+		tail    msgRow
+		hasTail bool
+	)
+	for rows.Next() {
+		var (
+			r    msgRow
+			role string
+		)
+		if err := rows.Scan(&r.id, &r.runID, &r.parentID, &r.seq, &role, &r.partsJSON, &r.createdAt); err != nil {
+			return nil, fmt.Errorf("sqlite: scan stored message: %w", err)
+		}
+		r.role = provider.Role(role)
+		byID[r.id] = r
+		tail = r
+		hasTail = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate stored messages: %w", err)
+	}
+	if !hasTail {
+		return []store.StoredMessage{}, nil
+	}
+
+	curID := tail.id
+	if tail.role == provider.RoleAssistant {
+		msg, err := decodeMessage(tail.role, tail.partsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: decode tail message %d: %w", tail.id, err)
+		}
+		if len(msg.ToolCalls()) > 0 {
+			if !tail.parentID.Valid {
+				return []store.StoredMessage{}, nil
+			}
+			curID = tail.parentID.Int64
+		}
+	}
+
+	chain := make([]store.StoredMessage, 0, len(byID))
+	visited := make(map[int64]bool, len(byID))
+	for {
+		if visited[curID] {
+			return nil, fmt.Errorf("sqlite: message parent cycle detected at id %d", curID)
+		}
+		visited[curID] = true
+		row, ok := byID[curID]
+		if !ok {
+			break
+		}
+		msg, err := decodeMessage(row.role, row.partsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: decode message %d: %w", row.id, err)
+		}
+		createdAt, err := parseTime(row.createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: parse message %d created_at: %w", row.id, err)
+		}
+		var parentID int64
+		if row.parentID.Valid {
+			parentID = row.parentID.Int64
+		}
+		chain = append(chain, store.StoredMessage{
+			ID:        row.id,
+			RunID:     row.runID.String,
+			ParentID:  parentID,
+			Seq:       row.seq,
+			Message:   msg,
+			CreatedAt: createdAt,
+		})
+		if !row.parentID.Valid {
+			break
+		}
+		curID = row.parentID.Int64
+	}
+	slices.Reverse(chain)
+	return chain, nil
+}
+
+func listCompactions(ctx context.Context, q rowQuerier, sessionID string) ([]store.Compaction, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, session_id, parent_compaction_id, through_message_id, strategy,
+		        summary_text, model, metadata_json, tokens_before, tokens_after, created_at
+		 FROM compactions
+		 WHERE session_id = ?
+		 ORDER BY id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list compactions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]store.Compaction, 0)
+	for rows.Next() {
+		var (
+			c         store.Compaction
+			parentID  sql.NullInt64
+			createdAt string
+		)
+		if err := rows.Scan(
+			&c.ID,
+			&c.SessionID,
+			&parentID,
+			&c.ThroughMessageID,
+			&c.Strategy,
+			&c.SummaryText,
+			&c.Model,
+			&c.MetadataJSON,
+			&c.TokensBefore,
+			&c.TokensAfter,
+			&createdAt,
+		); err != nil {
+			return nil, fmt.Errorf("sqlite: scan compaction: %w", err)
+		}
+		if parentID.Valid {
+			c.ParentCompactionID = parentID.Int64
+		}
+		c.CreatedAt, err = parseTime(createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: parse compaction %d created_at: %w", c.ID, err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate compactions: %w", err)
+	}
+	return out, nil
+}
+
+// selectDeepestCompaction picks the compaction whose ThroughMessageID is furthest
+// along the active message chain (highest index in indexByID), breaking ties by
+// highest compaction ID.
+func selectDeepestCompaction(compactions []store.Compaction, indexByID map[int64]int) (store.Compaction, int, bool) {
+	var (
+		best    store.Compaction
+		bestIdx = -1
+		found   bool
+	)
+	for _, c := range compactions {
+		idx, ok := indexByID[c.ThroughMessageID]
+		if !ok {
+			continue
+		}
+		if !found || idx > bestIdx || (idx == bestIdx && c.ID > best.ID) {
+			best = c
+			bestIdx = idx
+			found = true
+		}
+	}
+	return best, bestIdx, found
+}
+
+func projectCompactedMessages(rawMsgs []store.StoredMessage, comp store.Compaction) ([]provider.Message, error) {
+	switch comp.Strategy {
+	case store.CompactionStrategyToolPrune:
+		meta, err := compact.DecodeToolPruneMetadata(comp.MetadataJSON)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: decode compaction %d metadata: %w", comp.ID, err)
+		}
+		projected, _ := compact.ApplyToolPrune(rawMsgs, comp.ThroughMessageID, meta.MaxToolBytes)
+		return projected, nil
+	default:
+		return nil, fmt.Errorf("sqlite: unsupported compaction strategy %q", comp.Strategy)
+	}
 }
 
 type rowScanner interface {

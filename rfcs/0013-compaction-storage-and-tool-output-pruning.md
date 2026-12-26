@@ -1,6 +1,6 @@
 # RFC-0013: Compaction Storage Foundation & Deterministic Tool-Output Pruning
 
-- **Status**: Draft
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
@@ -92,7 +92,7 @@ type ActiveContext struct {
 }
 ```
 
-Add to `Store` (or a `CompactionStore` interface implemented by `*sqlite.Store`):
+Add to `Store`:
 - `ListMessages(ctx context.Context, sessionID string) ([]StoredMessage, error)` — active raw chain with DB IDs (after crash-safe tail rollback).
 - `LoadActiveContext(ctx context.Context, sessionID string) (ActiveContext, error)` — loads raw active chain, selects the deepest `Compaction` whose `through_message_id` is on the chain, and projects the model-ready `Messages`.
 - `SaveCompaction(ctx context.Context, c Compaction) (Compaction, error)` — validates `through_message_id` belongs to `session_id` and persists the checkpoint.
@@ -118,7 +118,7 @@ Zero database dependencies; operates purely on `[]store.StoredMessage` / `[]prov
   - Returns the `ThroughMessageID` (or `0, false` if the session is too short to compact safely).
 - **Tier 1 Tool-Output Pruning (`prune.go`)**:
   - For messages at or before `ThroughMessageID`, inspects `PartToolResult` parts whose serialized `Content` exceeds `MaxToolBytes` (default `2048` bytes).
-  - Replaces `ToolResult.Content` with a structured stub, e.g. `{"pruned": true, "tool": "<name>", "original_bytes": 14820, "note": "Tool output pruned during compaction; raw output preserved in session history."}`.
+  - Replaces `ToolResult.Content` (including `IsError: true` results) with a structured stub, e.g. `{"pruned": true, "tool": "<name>", "original_bytes": 14820, "note": "Tool output pruned during compaction; raw output preserved in session history."}`.
   - Keeps `CallID`, `Name`, `IsError`, and all non-tool-result parts (`PartText`, `PartThought`, `ThoughtSignature`, `PartToolCall`) 100% intact.
   - Persisted `metadata_json` stores `{"max_tool_bytes": 2048}` so `LoadActiveContext` reproduces the exact pruned prefix deterministically on every resume.
 
@@ -157,21 +157,34 @@ nano-harness sessions compact [--db <path>] [--keep-turns N] [--max-tool-bytes N
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits `0` with zero warnings.
-- [ ] `go test -race -count=1 ./...` passes completely offline.
-- [ ] Migration v1 → v2 test verifies existing v1 SQLite databases upgrade cleanly with zero data loss.
-- [ ] Dual-view test verifies:
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits `0` with zero warnings.
+- [x] `go test -race -count=1 ./...` passes completely offline.
+- [x] Migration v1 → v2 test verifies existing v1 SQLite databases upgrade cleanly with zero data loss.
+- [x] Dual-view test verifies:
   1. After `sessions compact`, `store.LoadHistory` still returns the complete, unpruned raw tool outputs verbatim.
   2. `store.LoadActiveContext` returns pruned tool results before `through_message_id` and verbatim messages after it.
   3. Resuming a compacted session persists only newly generated messages in `messages` (zero synthetic/pruned rows inserted into `messages`).
-- [ ] Safe-boundary unit tests confirm `PartToolCall`/`PartToolResult` pairs are never split and `ThoughtSignature` is never stripped.
-- [ ] CLI smoke checks pass for `sessions compact --dry-run`, `sessions compact`, `sessions show` (displaying compaction metadata), and `sessions export`.
+- [x] Safe-boundary unit tests confirm `PartToolCall`/`PartToolResult` pairs are never split and `ThoughtSignature` is never stripped.
+- [x] CLI smoke checks pass for `sessions compact --dry-run`, `sessions compact`, `sessions show` (displaying compaction metadata), and `sessions export`.
 
 ## 8. Open Questions
 
-- [ ] Should `sessions show` also support an optional `--messages` flag to print the full raw conversation transcript with compaction checkpoint markers, or keep `sessions show` focused on metadata/runs for now? *(Proposed: defer `--messages` to a small follow-up or keep optional, so RFC-0013 stays tightly focused.)*
+- [x] Should `sessions show` also support an optional `--messages` flag to print the full raw conversation transcript with compaction checkpoint markers, or keep `sessions show` focused on metadata/runs for now? *(Resolved: defer `--messages` to a follow-up so RFC-0013 stays tightly focused.)*
+- [x] Should compaction methods be added directly to `store.Store` or split into a separate `CompactionStore` interface? *(Resolved: add directly to `store.Store`.)*
+- [x] Should `IsError: true` tool results exceeding `MaxToolBytes` be replaced with the same full stub? *(Resolved: yes, uniform full stub replacement while preserving `IsError: true`.)*
+- [x] Are default `--keep-turns 4` and `--max-tool-bytes 2048` acceptable? *(Resolved: yes.)*
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Added files**:
+  - `internal/compact/estimate.go`, `boundary.go`, `prune.go`, `compact_test.go`: zero-DB compaction engine (offline token estimation, safe cut-boundary detection, deterministic Tier 1 tool-output pruning with uniform stub replacement including `IsError: true`).
+  - `internal/store/sqlite/compaction_test.go`: v1 → v2 migration, dual-view persistence, crash-rollback ancestor fallback, and `ListEvents` / `ExportJSONL` tests.
+  - `cmd/nano-harness/sessions_compact_test.go`: CLI integration tests for `sessions compact`, `--dry-run`, `--json`, re-compaction chaining, `sessions show`, resumed runs, and `sessions export`.
+- **Modified files**:
+  - `internal/store/store.go`: added `StoredMessage`, `Compaction`, `ActiveContext`, strategy constants, and `ListMessages`, `LoadActiveContext`, `SaveCompaction`, `ListCompactions` directly on `store.Store`.
+  - `internal/store/sqlite/migrate.go` & `sqlite.go`: migration v2 (`compactions` table + indexes), dual-view projection, and compaction-aware `RunWriter` / `ListEvents`.
+  - `cmd/nano-harness/main.go` & `sessions.go`: wired `LoadActiveContext` for SQLite resume, added `sessions compact`, and added compaction metadata to `sessions show`.
+  - `README.md`: documented `sessions compact` usage examples.
+- **Verification**: `gofmt -l .` (clean), `go vet ./...` (exit 0), `go test -race -count=1 ./...` (all 10 packages passed offline), plus end-to-end CLI smoke checks.
+- **Next**: Proceed to [RFC-0014](./0014-llm-structured-summarization-compaction.md) for Tier 2 LLM-driven structured summarization.

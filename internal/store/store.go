@@ -17,6 +17,42 @@ var (
 	ErrUnsupportedSchema = errors.New("store: unsupported database schema version")
 )
 
+const (
+	CompactionStrategyToolPrune  = "tool_prune"
+	CompactionStrategyLLMSummary = "llm_summary"
+)
+
+type StoredMessage struct {
+	ID        int64
+	RunID     string
+	ParentID  int64
+	Seq       int
+	Message   provider.Message
+	CreatedAt time.Time
+}
+
+type Compaction struct {
+	ID                 int64
+	SessionID          string
+	ParentCompactionID int64
+	ThroughMessageID   int64
+	Strategy           string
+	SummaryText        string
+	Model              string
+	MetadataJSON       string
+	TokensBefore       int
+	TokensAfter        int
+	CreatedAt          time.Time
+}
+
+type ActiveContext struct {
+	Messages     []provider.Message // model-ready context with latest compaction applied
+	Compaction   *Compaction        // nil if no compaction applies to active branch
+	TailMessages []StoredMessage    // verbatim raw messages after ThroughMessageID
+	RawCount     int                // total raw messages on active chain
+	LastRawRole  provider.Role      // role of last raw message (for resume validation)
+}
+
 type Session struct {
 	ID        string
 	Title     string
@@ -75,6 +111,19 @@ type Store interface {
 	// LoadHistory returns the active conversation history for a session, applying
 	// crash-safe tail rollback if the last run stopped mid-tool execution.
 	LoadHistory(ctx context.Context, sessionID string) ([]provider.Message, error)
+
+	// ListMessages returns the active raw message chain with DB IDs (after crash-safe tail rollback).
+	ListMessages(ctx context.Context, sessionID string) ([]StoredMessage, error)
+
+	// LoadActiveContext loads the raw active chain, selects the deepest Compaction
+	// whose through_message_id is on the chain, and projects the model-ready Messages.
+	LoadActiveContext(ctx context.Context, sessionID string) (ActiveContext, error)
+
+	// SaveCompaction validates through_message_id belongs to sessionID and persists the checkpoint.
+	SaveCompaction(ctx context.Context, c Compaction) (Compaction, error)
+
+	// ListCompactions returns all compactions for a session ordered by id ASC.
+	ListCompactions(ctx context.Context, sessionID string) ([]Compaction, error)
 
 	// BeginRun opens a RunWriter for recording a single Runner.Run execution.
 	// initialMessages are any newly appended user message(s) not yet persisted in the session.

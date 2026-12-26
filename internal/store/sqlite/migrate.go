@@ -75,6 +75,26 @@ CREATE INDEX idx_events_session_id ON events(session_id, id);
 CREATE INDEX idx_events_run_seq ON events(run_id, seq);
 `,
 	},
+	{
+		version: 2,
+		sql: `
+CREATE TABLE compactions (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id           TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    parent_compaction_id INTEGER REFERENCES compactions(id) ON DELETE SET NULL,
+    through_message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    strategy             TEXT NOT NULL,
+    summary_text         TEXT NOT NULL DEFAULT '',
+    model                TEXT NOT NULL DEFAULT '',
+    metadata_json        TEXT NOT NULL DEFAULT '{}',
+    tokens_before        INTEGER NOT NULL DEFAULT 0,
+    tokens_after         INTEGER NOT NULL DEFAULT 0,
+    created_at           TEXT NOT NULL
+);
+CREATE INDEX idx_compactions_session_id ON compactions(session_id, id DESC);
+CREATE INDEX idx_compactions_session_through ON compactions(session_id, through_message_id);
+`,
+	},
 }
 
 func latestSchemaVersion() int {

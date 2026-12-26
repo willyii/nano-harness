@@ -85,7 +85,7 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n")
-		fmt.Fprintf(fs.Output(), "       nano-harness sessions <list|show|delete|export|import> [flags]\n\n")
+		fmt.Fprintf(fs.Output(), "       nano-harness sessions <list|show|compact|delete|export|import> [flags]\n\n")
 		fmt.Fprintf(fs.Output(), "A minimal, hackable AI agent harness.\n\n")
 		fmt.Fprintf(fs.Output(), "Flags:\n")
 		fs.PrintDefaults()
@@ -168,6 +168,8 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	var (
 		history            []provider.Message
+		hasRawHistory      bool
+		lastRawRole        provider.Role
 		sessionStore       store.Store
 		isNewSQLiteSession bool
 	)
@@ -180,6 +182,10 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 			return 1
 		}
 		history = loaded
+		hasRawHistory = len(history) > 0
+		if hasRawHistory {
+			lastRawRole = history[len(history)-1].Role
+		}
 
 	case sessionModeSQLite:
 		s, err := sqlite.Open(effectiveDBPath)
@@ -203,12 +209,14 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 				return 1
 			}
 		} else {
-			loaded, err := sessionStore.LoadHistory(ctx, sessionID)
+			activeCtx, err := sessionStore.LoadActiveContext(ctx, sessionID)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
-			history = loaded
+			history = activeCtx.Messages
+			hasRawHistory = activeCtx.RawCount > 0
+			lastRawRole = activeCtx.LastRawRole
 		}
 	}
 
@@ -218,12 +226,11 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		history = append(history, userMsg)
 		initialMessages = []provider.Message{userMsg}
 	} else {
-		if len(history) == 0 {
+		if !hasRawHistory {
 			fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
 			return 2
 		}
-		lastRole := history[len(history)-1].Role
-		if lastRole != provider.RoleTool && lastRole != provider.RoleUser {
+		if lastRawRole != provider.RoleTool && lastRawRole != provider.RoleUser {
 			fmt.Fprintf(stderr, "error: session already ended with an assistant reply; pass --prompt to continue\n")
 			return 2
 		}
