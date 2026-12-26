@@ -65,7 +65,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFactory) int {
 	if len(args) > 0 && args[0] == "sessions" {
-		return runSessions(args[1:], stdout, stderr)
+		return runSessions(args[1:], stdout, stderr, factory)
 	}
 
 	fs := flag.NewFlagSet("nano-harness", flag.ContinueOnError)

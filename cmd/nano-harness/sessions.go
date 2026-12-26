@@ -61,16 +61,19 @@ type compactionJSON struct {
 }
 
 type compactResultJSON struct {
-	SessionID          string `json:"session_id"`
-	CompactionID       int64  `json:"compaction_id,omitempty"`
-	ParentCompactionID int64  `json:"parent_compaction_id,omitempty"`
-	Strategy           string `json:"strategy"`
-	ThroughMessageID   int64  `json:"through_message_id,omitempty"`
-	PrunedToolResults  int    `json:"pruned_tool_results"`
-	TokensBefore       int    `json:"tokens_before"`
-	TokensAfter        int    `json:"tokens_after"`
-	Compacted          bool   `json:"compacted"`
-	DryRun             bool   `json:"dry_run,omitempty"`
+	SessionID            string `json:"session_id"`
+	CompactionID         int64  `json:"compaction_id,omitempty"`
+	ParentCompactionID   int64  `json:"parent_compaction_id,omitempty"`
+	Strategy             string `json:"strategy"`
+	Model                string `json:"model,omitempty"`
+	ThroughMessageID     int64  `json:"through_message_id,omitempty"`
+	PrunedToolResults    int    `json:"pruned_tool_results"`
+	MessageCount         int    `json:"message_count,omitempty"`
+	EstimatedInputTokens int    `json:"estimated_input_tokens,omitempty"`
+	TokensBefore         int    `json:"tokens_before"`
+	TokensAfter          int    `json:"tokens_after"`
+	Compacted            bool   `json:"compacted"`
+	DryRun               bool   `json:"dry_run,omitempty"`
 }
 
 type sessionDetailJSON struct {
@@ -80,7 +83,7 @@ type sessionDetailJSON struct {
 	Runs         []runJSON        `json:"runs"`
 }
 
-func runSessions(args []string, stdout, stderr io.Writer) int {
+func runSessions(args []string, stdout, stderr io.Writer, factory providerFactory) int {
 	if len(args) == 0 {
 		printSessionsUsage(stderr)
 		return 2
@@ -95,7 +98,7 @@ func runSessions(args []string, stdout, stderr io.Writer) int {
 	case "show":
 		return runSessionsShow(args[1:], stdout, stderr)
 	case "compact":
-		return runSessionsCompact(args[1:], stdout, stderr)
+		return runSessionsCompact(args[1:], stdout, stderr, factory)
 	case "delete":
 		return runSessionsDelete(args[1:], stdout, stderr)
 	case "export":
@@ -115,7 +118,7 @@ func printSessionsUsage(w io.Writer) {
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  list    [--db <path>] [--limit N] [--workdir <dir>] [--json]")
 	fmt.Fprintln(w, "  show    [--db <path>] [--json] <session-id>")
-	fmt.Fprintln(w, "  compact [--db <path>] [--keep-turns N] [--max-tool-bytes N] [--dry-run] [--json] <session-id>")
+	fmt.Fprintln(w, "  compact [--db <path>] [--strategy auto|prune|summarize] [--keep-turns N] [--max-tool-bytes N] [--model <model>] [--dry-run] [--json] <session-id>")
 	fmt.Fprintln(w, "  delete  [--db <path>] <session-id>")
 	fmt.Fprintln(w, "  export  [--db <path>] [--out <path>] <session-id>")
 	fmt.Fprintln(w, "  import  [--db <path>] [--id <session-id>] <path.jsonl>")
@@ -402,18 +405,21 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
+func runSessionsCompact(args []string, stdout, stderr io.Writer, factory providerFactory) int {
 	fs := flag.NewFlagSet("nano-harness sessions compact", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	envFile := fs.String("env-file", ".env", "Path to optional .env file")
+	strategyFlag := fs.String("strategy", "auto", "Compaction strategy: auto, prune, or summarize")
 	keepTurns := fs.Int("keep-turns", compact.DefaultKeepTurns, "Number of recent user turns to keep verbatim")
 	maxToolBytes := fs.Int("max-tool-bytes", compact.DefaultMaxToolBytes, "Maximum serialized tool output bytes before pruning")
-	dryRun := fs.Bool("dry-run", false, "Compute and print compaction plan without writing to SQLite")
+	modelOverride := fs.String("model", "", "Optional model override for LLM summarization")
+	dryRun := fs.Bool("dry-run", false, "Compute and print compaction plan without calling LLM or writing to SQLite")
 	asJSON := fs.Bool("json", false, "Output compaction result as JSON")
 
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions compact [--db <path>] [--keep-turns N] [--max-tool-bytes N] [--dry-run] [--json] <session-id>\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage: nano-harness sessions compact [--db <path>] [--strategy auto|prune|summarize] [--keep-turns N] [--max-tool-bytes N] [--model <model>] [--dry-run] [--json] <session-id>\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
@@ -432,6 +438,13 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 	if sessionID == "" {
 		fmt.Fprintf(stderr, "error: <session-id> must not be empty\n")
 		fs.Usage()
+		return 2
+	}
+	strategy := strings.ToLower(strings.TrimSpace(*strategyFlag))
+	switch strategy {
+	case "auto", "prune", "summarize":
+	default:
+		fmt.Fprintf(stderr, "error: invalid --strategy %q (must be auto, prune, or summarize)\n", *strategyFlag)
 		return 2
 	}
 	if *keepTurns < 0 {
@@ -466,7 +479,7 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 	}
 	defer func() { _ = s.Close() }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
 
 	rawMsgs, err := s.ListMessages(ctx, sessionID)
@@ -480,9 +493,66 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	plan, err := compact.PruneToolOutputs(rawMsgs, compact.PruneOptions{
+	hasActiveLLMSummary := activeCtx.Compaction != nil && activeCtx.Compaction.Strategy == store.CompactionStrategyLLMSummary
+
+	if strategy == "prune" {
+		if hasActiveLLMSummary {
+			fmt.Fprintf(stderr, "error: session %q already has an active %s compaction (id=%d); use --strategy summarize or --strategy auto to avoid shadowing the existing summary\n",
+				sessionID, store.CompactionStrategyLLMSummary, activeCtx.Compaction.ID)
+			return 1
+		}
+		return runPruneCompact(ctx, s, sessionID, rawMsgs, activeCtx, *keepTurns, *maxToolBytes, *dryRun, *asJSON, stdout, stderr)
+	}
+
+	if strategy == "auto" && !hasActiveLLMSummary {
+		plan, err := compact.PruneToolOutputs(rawMsgs, compact.PruneOptions{
+			KeepTurns:    *keepTurns,
+			MaxToolBytes: *maxToolBytes,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		tokensBefore := compact.EstimateMessagesTokens(activeCtx.Messages)
+		newlyPruned := computeNewlyPrunedCount(activeCtx, plan)
+		savings := tokensBefore - plan.TokensAfter
+		if newlyPruned > 0 && tokensBefore > 0 && savings*100 >= tokensBefore*compact.AutoPruneMinSavingsPercent {
+			return finishPruneCompact(ctx, s, sessionID, activeCtx, plan, tokensBefore, newlyPruned, *dryRun, *asJSON, stdout, stderr)
+		}
+	}
+
+	return runSummarizeCompact(ctx, s, sessionID, rawMsgs, activeCtx, compact.SummarizeOptions{
+		Model:        strings.TrimSpace(*modelOverride),
 		KeepTurns:    *keepTurns,
 		MaxToolBytes: *maxToolBytes,
+	}, *envFile, *dryRun, *asJSON, factory, stdout, stderr)
+}
+
+func computeNewlyPrunedCount(activeCtx store.ActiveContext, plan compact.PruneResult) int {
+	if plan.PrunedCount <= 0 || plan.ThroughMessageID <= 0 {
+		return 0
+	}
+	if activeCtx.Compaction == nil {
+		return plan.PrunedCount
+	}
+	return countNewlyPrunedToolResults(activeCtx.Messages, plan.Messages)
+}
+
+func runPruneCompact(
+	ctx context.Context,
+	s store.Store,
+	sessionID string,
+	rawMsgs []store.StoredMessage,
+	activeCtx store.ActiveContext,
+	keepTurns int,
+	maxToolBytes int,
+	dryRun bool,
+	asJSON bool,
+	stdout, stderr io.Writer,
+) int {
+	plan, err := compact.PruneToolOutputs(rawMsgs, compact.PruneOptions{
+		KeepTurns:    keepTurns,
+		MaxToolBytes: maxToolBytes,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -490,24 +560,31 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 	}
 
 	tokensBefore := compact.EstimateMessagesTokens(activeCtx.Messages)
-	newlyPruned := 0
-	if plan.PrunedCount > 0 && plan.ThroughMessageID > 0 {
-		if activeCtx.Compaction == nil {
-			newlyPruned = plan.PrunedCount
-		} else {
-			newlyPruned = countNewlyPrunedToolResults(activeCtx.Messages, plan.Messages)
-		}
-	}
+	newlyPruned := computeNewlyPrunedCount(activeCtx, plan)
+	return finishPruneCompact(ctx, s, sessionID, activeCtx, plan, tokensBefore, newlyPruned, dryRun, asJSON, stdout, stderr)
+}
 
+func finishPruneCompact(
+	ctx context.Context,
+	s store.Store,
+	sessionID string,
+	activeCtx store.ActiveContext,
+	plan compact.PruneResult,
+	tokensBefore int,
+	newlyPruned int,
+	dryRun bool,
+	asJSON bool,
+	stdout, stderr io.Writer,
+) int {
 	if newlyPruned == 0 {
-		if *asJSON {
+		if asJSON {
 			if err := writeJSON(stdout, compactResultJSON{
 				SessionID:    sessionID,
 				Strategy:     store.CompactionStrategyToolPrune,
 				TokensBefore: tokensBefore,
 				TokensAfter:  tokensBefore,
 				Compacted:    false,
-				DryRun:       *dryRun,
+				DryRun:       dryRun,
 			}); err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
@@ -525,7 +602,7 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var compactionID int64
-	if !*dryRun {
+	if !dryRun {
 		saved, err := s.SaveCompaction(ctx, store.Compaction{
 			SessionID:          sessionID,
 			ParentCompactionID: parentID,
@@ -542,7 +619,7 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 		compactionID = saved.ID
 	}
 
-	if *asJSON {
+	if asJSON {
 		if err := writeJSON(stdout, compactResultJSON{
 			SessionID:          sessionID,
 			CompactionID:       compactionID,
@@ -552,8 +629,8 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 			PrunedToolResults:  newlyPruned,
 			TokensBefore:       tokensBefore,
 			TokensAfter:        tokensAfter,
-			Compacted:          !*dryRun,
-			DryRun:             *dryRun,
+			Compacted:          !dryRun,
+			DryRun:             dryRun,
 		}); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -561,7 +638,7 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if *dryRun {
+	if dryRun {
 		fmt.Fprintf(stdout, "Dry run: would compact session %s (strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
 			sessionID,
 			store.CompactionStrategyToolPrune,
@@ -581,6 +658,153 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer) int {
 			tokensAfter,
 		)
 	}
+	return 0
+}
+
+func runSummarizeCompact(
+	ctx context.Context,
+	s store.Store,
+	sessionID string,
+	rawMsgs []store.StoredMessage,
+	activeCtx store.ActiveContext,
+	opts compact.SummarizeOptions,
+	envFile string,
+	dryRun bool,
+	asJSON bool,
+	factory providerFactory,
+	stdout, stderr io.Writer,
+) int {
+	plan, err := compact.PlanSummarize(rawMsgs, activeCtx.Compaction, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	hasActiveLLMSummary := activeCtx.Compaction != nil && activeCtx.Compaction.Strategy == store.CompactionStrategyLLMSummary
+
+	if plan.ThroughMessageID == 0 {
+		if asJSON {
+			if err := writeJSON(stdout, compactResultJSON{
+				SessionID:          sessionID,
+				ParentCompactionID: plan.ParentCompactionID,
+				Strategy:           store.CompactionStrategyLLMSummary,
+				TokensBefore:       plan.TokensBefore,
+				TokensAfter:        plan.TokensBefore,
+				Compacted:          false,
+				DryRun:             dryRun,
+			}); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		if hasActiveLLMSummary {
+			fmt.Fprintln(stdout, "Nothing new to compact.")
+		} else {
+			fmt.Fprintln(stdout, "Nothing to compact.")
+		}
+		return 0
+	}
+
+	if dryRun {
+		if asJSON {
+			if err := writeJSON(stdout, compactResultJSON{
+				SessionID:            sessionID,
+				ParentCompactionID:   plan.ParentCompactionID,
+				Strategy:             store.CompactionStrategyLLMSummary,
+				Model:                opts.Model,
+				ThroughMessageID:     plan.ThroughMessageID,
+				MessageCount:         plan.MessageCount,
+				EstimatedInputTokens: plan.EstimatedInputTokens,
+				TokensBefore:         plan.TokensBefore,
+				TokensAfter:          plan.TokensBefore,
+				Compacted:            false,
+				DryRun:               true,
+			}); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		fmt.Fprintf(stdout, "Dry run: would compact session %s (strategy=%s, through_message_id=%d, messages=%d, estimated_input_tokens=%d, tokens_before=%d)\n",
+			sessionID,
+			store.CompactionStrategyLLMSummary,
+			plan.ThroughMessageID,
+			plan.MessageCount,
+			plan.EstimatedInputTokens,
+			plan.TokensBefore,
+		)
+		return 0
+	}
+
+	cfg, err := config.Load(envFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	p, err := factory(ctx, cfg)
+	if err != nil {
+		if errors.Is(err, provider.ErrMissingAPIKey) {
+			fmt.Fprintf(stderr, "error: %v (set GEMINI_API_KEY in environment or %s)\n", err, envFile)
+			return 1
+		}
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	res, err := compact.Summarize(ctx, p, rawMsgs, activeCtx.Compaction, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if res.Model == "" {
+		res.Model = cfg.DefaultModel
+	}
+
+	saved, err := s.SaveCompaction(ctx, store.Compaction{
+		SessionID:          sessionID,
+		ParentCompactionID: res.ParentCompactionID,
+		ThroughMessageID:   res.ThroughMessageID,
+		Strategy:           store.CompactionStrategyLLMSummary,
+		SummaryText:        res.SummaryText,
+		Model:              res.Model,
+		TokensBefore:       res.TokensBefore,
+		TokensAfter:        res.TokensAfter,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if asJSON {
+		if err := writeJSON(stdout, compactResultJSON{
+			SessionID:          sessionID,
+			CompactionID:       saved.ID,
+			ParentCompactionID: res.ParentCompactionID,
+			Strategy:           store.CompactionStrategyLLMSummary,
+			Model:              res.Model,
+			ThroughMessageID:   res.ThroughMessageID,
+			MessageCount:       plan.MessageCount,
+			TokensBefore:       res.TokensBefore,
+			TokensAfter:        res.TokensAfter,
+			Compacted:          true,
+		}); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "Compacted session %s (id=%d, strategy=%s, model=%s, through_message_id=%d, messages=%d, tokens=%d -> %d)\n",
+		sessionID,
+		saved.ID,
+		store.CompactionStrategyLLMSummary,
+		res.Model,
+		res.ThroughMessageID,
+		plan.MessageCount,
+		res.TokensBefore,
+		res.TokensAfter,
+	)
 	return 0
 }
 

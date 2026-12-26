@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,6 +99,7 @@ func TestSessionsCompactNonExistentDBAndUsageErrors(t *testing.T) {
 		{"sessions", "compact"},
 		{"sessions", "compact", "--keep-turns", "-1", "demo"},
 		{"sessions", "compact", "--max-tool-bytes", "0", "demo"},
+		{"sessions", "compact", "--strategy", "invalid", "demo"},
 	}
 	for _, args := range usageCases {
 		stdout.Reset()
@@ -166,15 +168,15 @@ func TestSessionsCompactDryRunCompactRecompactShowAndResume(t *testing.T) {
 		t.Fatalf("unexpected res1: %+v", res1)
 	}
 
-	// 4. Running compact again immediately with same flags -> no-op, no redundant row.
+	// 4. Running --strategy prune again immediately with same flags -> no-op, no redundant row.
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"sessions", "compact", "--db", dbPath, "--keep-turns", "1", sessionID}, &stdout, &stderr)
+	code = run([]string{"sessions", "compact", "--db", dbPath, "--strategy", "prune", "--keep-turns", "1", sessionID}, &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("repeat compact exit = %d, want 0; stderr=%s", code, stderr.String())
+		t.Fatalf("repeat prune compact exit = %d, want 0; stderr=%s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "Nothing to compact.") {
-		t.Errorf("repeat compact stdout = %q, want 'Nothing to compact.'", stdout.String())
+		t.Errorf("repeat prune compact stdout = %q, want 'Nothing to compact.'", stdout.String())
 	}
 
 	// 5. sessions show (text & JSON) includes compaction metadata.
@@ -279,15 +281,318 @@ func TestSessionsCompactDryRunCompactRecompactShowAndResume(t *testing.T) {
 type cliCaptureProvider struct {
 	onReq func(provider.Request)
 	reply string
+	model string
+	err   error
 }
 
 func (p *cliCaptureProvider) Generate(_ context.Context, req provider.Request) (provider.Response, error) {
 	if p.onReq != nil {
 		p.onReq(req)
 	}
+	if p.err != nil {
+		return provider.Response{}, p.err
+	}
+	model := p.model
+	if model == "" {
+		model = "gemini-test"
+	}
 	return provider.Response{
-		Model:      "gemini-test",
+		Model:      model,
 		StopReason: provider.StopReasonEndTurn,
 		Message:    provider.NewTextMessage(provider.RoleAssistant, p.reply),
 	}, nil
+}
+
+func seedTextSession(t *testing.T, dbPath, sessionID string, turns int) {
+	t.Helper()
+
+	s, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx := context.Background()
+	if _, err := s.CreateSession(ctx, store.Session{
+		ID:      sessionID,
+		WorkDir: "/repo",
+		Model:   "gemini-test",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	for i := 1; i <= turns; i++ {
+		rw, err := s.BeginRun(ctx, sessionID, store.Run{Model: "gemini-test"}, []provider.Message{
+			provider.NewTextMessage(provider.RoleUser, "user message turn "+string(rune('0'+i))+" "+strings.Repeat("word ", 60)),
+		})
+		if err != nil {
+			t.Fatalf("BeginRun turn %d: %v", i, err)
+		}
+		rw.Record(loop.Event{
+			Type: loop.EventModelResponse,
+			Step: 1,
+			Response: &provider.Response{
+				Model:      "gemini-test",
+				StopReason: provider.StopReasonEndTurn,
+				Message:    provider.NewTextMessage(provider.RoleAssistant, "assistant reply turn "+string(rune('0'+i))+" "+strings.Repeat("answer ", 60)),
+			},
+		})
+		if err := rw.Finish(ctx, loop.Result{Steps: 1, StopReason: loop.StopReasonCompleted}, nil); err != nil {
+			t.Fatalf("Finish turn %d: %v", i, err)
+		}
+	}
+}
+
+func TestSessionsCompactSummarizeDryRunModelNoOpAndShadowingGuard(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "sessions.db")
+	sessionID := "sum-cli-demo"
+	seedTextSession(t, dbPath, sessionID, 3)
+
+	llmCalls := 0
+	var capturedReqs []provider.Request
+	factory := func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return &cliCaptureProvider{
+			onReq: func(req provider.Request) {
+				llmCalls++
+				capturedReqs = append(capturedReqs, req)
+			},
+			model: "gemini-2.5-flash",
+			reply: "## User Goal & Requirements\nGoal\n## Key Decisions & Findings\nFindings\n## Files & Artifacts Touched\nNone\n## Current State & Open Next Steps\nNext",
+		}, nil
+	}
+
+	// 1. --strategy summarize --dry-run -> zero LLM calls, zero DB writes.
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath,
+		"--strategy", "summarize", "--keep-turns", "1", "--model", "gemini-2.5-flash", "--dry-run", "--json", sessionID,
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("summarize dry-run exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if llmCalls != 0 {
+		t.Fatalf("expected 0 LLM calls during --dry-run, got %d", llmCalls)
+	}
+	var dryRes compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &dryRes); err != nil {
+		t.Fatalf("unmarshal dryRes: %v\nstdout=%s", err, stdout.String())
+	}
+	if dryRes.Compacted || !dryRes.DryRun || dryRes.Strategy != store.CompactionStrategyLLMSummary || dryRes.MessageCount != 4 || dryRes.EstimatedInputTokens <= 0 {
+		t.Fatalf("unexpected dryRes: %+v", dryRes)
+	}
+
+	// 2. Real --strategy summarize --model gemini-2.5-flash --json.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath,
+		"--strategy", "summarize", "--keep-turns", "1", "--model", "gemini-2.5-flash", "--json", sessionID,
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("summarize exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected 1 LLM call, got %d", llmCalls)
+	}
+	if capturedReqs[0].Model != "gemini-2.5-flash" || capturedReqs[0].Tools != nil {
+		t.Errorf("unexpected summarizer req: model=%q tools=%v", capturedReqs[0].Model, capturedReqs[0].Tools)
+	}
+	var sumRes compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &sumRes); err != nil {
+		t.Fatalf("unmarshal sumRes: %v", err)
+	}
+	if !sumRes.Compacted || sumRes.CompactionID <= 0 || sumRes.Strategy != store.CompactionStrategyLLMSummary || sumRes.Model != "gemini-2.5-flash" {
+		t.Fatalf("unexpected sumRes: %+v", sumRes)
+	}
+
+	// 3. Repeat --strategy summarize with no new messages -> "Nothing new to compact.", exit 0, zero new LLM calls.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath,
+		"--strategy", "summarize", "--keep-turns", "1", sessionID,
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("no-op summarize exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Nothing new to compact.") {
+		t.Errorf("no-op summarize stdout = %q, want 'Nothing new to compact.'", stdout.String())
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected no additional LLM call on no-op, total calls=%d", llmCalls)
+	}
+
+	// 4. Shadowing guard: manual --strategy prune after active llm_summary -> exit 1 with actionable error.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath,
+		"--strategy", "prune", "--keep-turns", "1", sessionID,
+	}, &stdout, &stderr, factory)
+	if code != 1 {
+		t.Fatalf("shadowing guard exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "--strategy summarize") || !strings.Contains(stderr.String(), "--strategy auto") {
+		t.Errorf("shadowing guard stderr missing actionable recommendation: %q", stderr.String())
+	}
+
+	// 5. --strategy auto after active llm_summary -> escalates directly to summarize (no-op here, zero LLM calls).
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath,
+		"--strategy", "auto", "--keep-turns", "1", sessionID,
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("auto after llm_summary exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Nothing new to compact.") {
+		t.Errorf("auto after llm_summary stdout = %q, want 'Nothing new to compact.'", stdout.String())
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected 0 new LLM calls on auto no-op, total=%d", llmCalls)
+	}
+}
+
+func TestSessionsCompactAutoEscalationAndPruneThreshold(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "sessions.db")
+
+	// Session A: text-only turns (0% tool prune savings < 20%) -> --strategy auto escalates to summarize.
+	seedTextSession(t, dbPath, "auto-escalate", 3)
+
+	llmCalls := 0
+	factory := func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return &cliCaptureProvider{
+			onReq: func(_ provider.Request) { llmCalls++ },
+			model: "gemini-auto",
+			reply: "Auto escalated summary.",
+		}, nil
+	}
+
+	// Dry-run on auto-escalate should preview llm_summary with 0 LLM calls.
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "auto", "--keep-turns", "1", "--dry-run", "--json", "auto-escalate",
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("auto escalate dry-run exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if llmCalls != 0 {
+		t.Fatalf("expected 0 LLM calls on auto dry-run, got %d", llmCalls)
+	}
+	var dryRes compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &dryRes); err != nil {
+		t.Fatalf("unmarshal dryRes: %v", err)
+	}
+	if dryRes.Strategy != store.CompactionStrategyLLMSummary {
+		t.Errorf("auto dry-run strategy = %q, want llm_summary", dryRes.Strategy)
+	}
+
+	// Real auto run escalates to llm_summary.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "auto", "--keep-turns", "1", "--json", "auto-escalate",
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("auto escalate exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected 1 LLM call on auto escalation, got %d", llmCalls)
+	}
+	var escRes compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &escRes); err != nil {
+		t.Fatalf("unmarshal escRes: %v", err)
+	}
+	if !escRes.Compacted || escRes.Strategy != store.CompactionStrategyLLMSummary {
+		t.Fatalf("unexpected escRes: %+v", escRes)
+	}
+
+	// Session B: huge tool output (>= 20% prune savings) -> --strategy auto picks tool_prune with 0 LLM calls.
+	seedCompactionSession(t, dbPath, "auto-prune", 2, 4000)
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "auto", "--keep-turns", "1", "--json", "auto-prune",
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("auto prune exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if llmCalls != 1 {
+		t.Fatalf("expected 0 LLM calls for auto-prune (>=20%% savings), total calls=%d", llmCalls)
+	}
+	var pruneRes compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &pruneRes); err != nil {
+		t.Fatalf("unmarshal pruneRes: %v", err)
+	}
+	if !pruneRes.Compacted || pruneRes.Strategy != store.CompactionStrategyToolPrune || pruneRes.PrunedToolResults != 1 {
+		t.Fatalf("unexpected pruneRes: %+v", pruneRes)
+	}
+}
+
+func TestSessionsCompactProviderErrorsWriteZeroDBRows(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "sessions.db")
+	sessionID := "err-sess"
+	seedTextSession(t, dbPath, sessionID, 3)
+
+	// 1. ErrMissingAPIKey -> exit 1 with actionable GEMINI_API_KEY hint.
+	missingKeyFactory := func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return nil, provider.ErrMissingAPIKey
+	}
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", sessionID,
+	}, &stdout, &stderr, missingKeyFactory)
+	if code != 1 {
+		t.Fatalf("missing key exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "GEMINI_API_KEY") {
+		t.Errorf("missing key stderr = %q, want GEMINI_API_KEY hint", stderr.String())
+	}
+
+	// 2. Upstream provider error -> exit 1, zero DB writes.
+	errFactory := func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return &cliCaptureProvider{err: errors.New("quota exceeded")}, nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", sessionID,
+	}, &stdout, &stderr, errFactory)
+	if code != 1 {
+		t.Fatalf("provider error exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "quota exceeded") {
+		t.Errorf("provider error stderr = %q, want 'quota exceeded'", stderr.String())
+	}
+
+	// 3. Empty summary response -> exit 1, zero DB writes.
+	emptyFactory := func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return &cliCaptureProvider{reply: "   \n  "}, nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", sessionID,
+	}, &stdout, &stderr, emptyFactory)
+	if code != 1 {
+		t.Fatalf("empty summary exit = %d, want 1", code)
+	}
+
+	// Verify 0 compactions persisted in SQLite.
+	s, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	comps, err := s.ListCompactions(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("ListCompactions: %v", err)
+	}
+	if len(comps) != 0 {
+		t.Fatalf("expected 0 compactions after provider errors, got %d", len(comps))
+	}
 }

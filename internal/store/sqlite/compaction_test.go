@@ -603,3 +603,369 @@ func (f *fixedToolExecutor) Execute(_ context.Context, call provider.ToolCall) p
 	}
 	return provider.ToolResult{CallID: call.ID, Name: call.Name, Content: map[string]any{"ok": true}}
 }
+
+func assertGeminiAlternation(t *testing.T, msgs []provider.Message) {
+	t.Helper()
+	geminiRole := func(r provider.Role) string {
+		if r == provider.RoleAssistant {
+			return "model"
+		}
+		return "user"
+	}
+	for i := 1; i < len(msgs); i++ {
+		if geminiRole(msgs[i-1].Role) == geminiRole(msgs[i].Role) {
+			t.Errorf("Gemini role alternation violated at index %d: %q (%s) followed by %q (%s)",
+				i, msgs[i-1].Role, geminiRole(msgs[i-1].Role), msgs[i].Role, geminiRole(msgs[i].Role))
+		}
+	}
+}
+
+func TestLLMSummaryStackedProjectionResumeAndEventRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.CreateSession(ctx, store.Session{ID: "llm-comp-sess", WorkDir: "/repo", Model: "gemini-test"}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	tailSig := []byte{0x11, 0x22, 0x33, 0x44}
+
+	// Seed 3 turns (6 messages): m1(u1), m2(a1), m3(u2), m4(a2), m5(u3), m6(a3 with ThoughtSignature).
+	turns := []struct {
+		user string
+		asst provider.Message
+	}{
+		{user: "TURN1_SECRET_MARKER", asst: provider.NewTextMessage(provider.RoleAssistant, "reply 1")},
+		{user: "TURN2_DELTA_MARKER", asst: provider.NewTextMessage(provider.RoleAssistant, "reply 2")},
+		{
+			user: "TURN3_TAIL_MARKER",
+			asst: provider.Message{
+				Role: provider.RoleAssistant,
+				Parts: []provider.Part{
+					{Kind: provider.PartThought, Text: "tail thought", ThoughtSignature: tailSig},
+					{Kind: provider.PartText, Text: "reply 3"},
+				},
+			},
+		},
+	}
+
+	for i, turn := range turns {
+		rw, err := st.BeginRun(ctx, "llm-comp-sess", store.Run{Model: "gemini-test"}, []provider.Message{
+			provider.NewTextMessage(provider.RoleUser, turn.user),
+		})
+		if err != nil {
+			t.Fatalf("BeginRun turn %d: %v", i+1, err)
+		}
+		rw.Record(loop.Event{
+			Type: loop.EventModelResponse,
+			Step: 1,
+			Response: &provider.Response{
+				Model:      "gemini-test",
+				StopReason: provider.StopReasonEndTurn,
+				Message:    turn.asst,
+			},
+		})
+		if err := rw.Finish(ctx, loop.Result{Steps: 1, StopReason: loop.StopReasonCompleted}, nil); err != nil {
+			t.Fatalf("Finish turn %d: %v", i+1, err)
+		}
+	}
+
+	// First compaction C1: keepTurns=2 -> summarizes m1..m2.
+	rawMsgs, err := st.ListMessages(ctx, "llm-comp-sess")
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(rawMsgs) != 6 {
+		t.Fatalf("expected 6 raw messages, got %d", len(rawMsgs))
+	}
+
+	sumProvider1 := &capturingProvider{
+		responses: []provider.Response{
+			{
+				Model:      "gemini-sum",
+				StopReason: provider.StopReasonEndTurn,
+				Message:    provider.NewTextMessage(provider.RoleAssistant, "SUMMARY_C1_BODY"),
+			},
+		},
+	}
+	res1, err := compact.Summarize(ctx, sumProvider1, rawMsgs, nil, compact.SummarizeOptions{KeepTurns: 2})
+	if err != nil {
+		t.Fatalf("Summarize C1: %v", err)
+	}
+	c1, err := st.SaveCompaction(ctx, store.Compaction{
+		SessionID:        "llm-comp-sess",
+		ThroughMessageID: res1.ThroughMessageID,
+		Strategy:         store.CompactionStrategyLLMSummary,
+		SummaryText:      res1.SummaryText,
+		Model:            res1.Model,
+		TokensBefore:     res1.TokensBefore,
+		TokensAfter:      res1.TokensAfter,
+	})
+	if err != nil {
+		t.Fatalf("SaveCompaction C1: %v", err)
+	}
+
+	// Second compaction C2 (stacked O(delta)): keepTurns=1 -> folds C1 + m3..m4 without re-reading m1..m2.
+	active1, err := st.LoadActiveContext(ctx, "llm-comp-sess")
+	if err != nil {
+		t.Fatalf("LoadActiveContext after C1: %v", err)
+	}
+	sumProvider2 := &capturingProvider{
+		responses: []provider.Response{
+			{
+				Model:      "gemini-sum",
+				StopReason: provider.StopReasonEndTurn,
+				Message:    provider.NewTextMessage(provider.RoleAssistant, "SUMMARY_C2_FOLDED"),
+			},
+		},
+	}
+	res2, err := compact.Summarize(ctx, sumProvider2, rawMsgs, active1.Compaction, compact.SummarizeOptions{KeepTurns: 1})
+	if err != nil {
+		t.Fatalf("Summarize C2: %v", err)
+	}
+	if res2.ParentCompactionID != c1.ID {
+		t.Fatalf("C2 ParentCompactionID = %d, want %d", res2.ParentCompactionID, c1.ID)
+	}
+	c2Transcript := sumProvider2.reqs[0].Messages[0].Text()
+	if !strings.Contains(c2Transcript, "SUMMARY_C1_BODY") || !strings.Contains(c2Transcript, "TURN2_DELTA_MARKER") {
+		t.Errorf("C2 transcript missing C1 summary or delta turn 2:\n%s", c2Transcript)
+	}
+	if strings.Contains(c2Transcript, "TURN1_SECRET_MARKER") {
+		t.Errorf("C2 transcript re-read turn 1 (violates O(delta)):\n%s", c2Transcript)
+	}
+
+	c2, err := st.SaveCompaction(ctx, store.Compaction{
+		SessionID:          "llm-comp-sess",
+		ParentCompactionID: res2.ParentCompactionID,
+		ThroughMessageID:   res2.ThroughMessageID,
+		Strategy:           store.CompactionStrategyLLMSummary,
+		SummaryText:        res2.SummaryText,
+		Model:              res2.Model,
+		TokensBefore:       res2.TokensBefore,
+		TokensAfter:        res2.TokensAfter,
+	})
+	if err != nil {
+		t.Fatalf("SaveCompaction C2: %v", err)
+	}
+
+	// Verify LoadHistory still returns all 6 raw messages untouched.
+	rawHist, err := st.LoadHistory(ctx, "llm-comp-sess")
+	if err != nil {
+		t.Fatalf("LoadHistory: %v", err)
+	}
+	if len(rawHist) != 6 || rawHist[0].Text() != "TURN1_SECRET_MARKER" {
+		t.Fatalf("LoadHistory altered raw messages: len=%d first=%q", len(rawHist), rawHist[0].Text())
+	}
+
+	// Verify LoadActiveContext projects [Summary(RoleUser), SummaryAck(RoleAssistant), u3, a3(with sig)].
+	active2, err := st.LoadActiveContext(ctx, "llm-comp-sess")
+	if err != nil {
+		t.Fatalf("LoadActiveContext after C2: %v", err)
+	}
+	if active2.Compaction == nil || active2.Compaction.ID != c2.ID {
+		t.Fatalf("active2.Compaction = %+v, want ID %d", active2.Compaction, c2.ID)
+	}
+	if len(active2.Messages) != 4 {
+		t.Fatalf("len(active2.Messages) = %d, want 4", len(active2.Messages))
+	}
+	assertGeminiAlternation(t, active2.Messages)
+	if !strings.Contains(active2.Messages[0].Text(), "SUMMARY_C2_FOLDED") {
+		t.Errorf("active2.Messages[0] missing summary text: %q", active2.Messages[0].Text())
+	}
+	if active2.Messages[1].Role != provider.RoleAssistant || active2.Messages[1].Text() != compact.SummaryAckMessage().Text() {
+		t.Errorf("active2.Messages[1] = %+v, want SummaryAck", active2.Messages[1])
+	}
+	if !bytes.Equal(active2.Messages[3].Parts[0].ThoughtSignature, tailSig) {
+		t.Errorf("tail ThoughtSignature lost in ActiveContext")
+	}
+
+	// Resume the compacted session (Run 4) and verify zero synthetic rows are inserted into messages.
+	u4 := provider.NewTextMessage(provider.RoleUser, "Follow-up after llm_summary")
+	rw4, err := st.BeginRun(ctx, "llm-comp-sess", store.Run{Model: "gemini-test"}, []provider.Message{u4})
+	if err != nil {
+		t.Fatalf("BeginRun 4: %v", err)
+	}
+	p4 := &capturingProvider{
+		responses: []provider.Response{
+			{
+				Model:      "gemini-test",
+				StopReason: provider.StopReasonEndTurn,
+				Message:    provider.NewTextMessage(provider.RoleAssistant, "Follow-up reply 4"),
+			},
+		},
+	}
+	runner4, err := loop.New(p4, nil, loop.Options{OnEvent: rw4.Record})
+	if err != nil {
+		t.Fatalf("loop.New 4: %v", err)
+	}
+	res4, err := runner4.Run(ctx, append(active2.Messages, u4))
+	if err != nil {
+		t.Fatalf("runner4.Run: %v", err)
+	}
+	if err := rw4.Finish(ctx, res4, nil); err != nil {
+		t.Fatalf("rw4.Finish: %v", err)
+	}
+
+	// Total rows in messages table must be 6 + 2 = 8 (zero synthetic summary/ack rows).
+	var totalRows int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE session_id = ?`, "llm-comp-sess").Scan(&totalRows); err != nil {
+		t.Fatalf("count messages: %v", err)
+	}
+	if totalRows != 8 {
+		t.Fatalf("messages row count = %d, want 8 (zero synthetic rows)", totalRows)
+	}
+
+	// Verify ListEvents reconstructs the exact provider.Request sent to p4.
+	run4Events, err := st.ListEvents(ctx, "llm-comp-sess", rw4.RunID())
+	if err != nil {
+		t.Fatalf("ListEvents run 4: %v", err)
+	}
+	var reqEv *store.EventRecord
+	for i := range run4Events {
+		if run4Events[i].Type == loop.EventModelRequest {
+			reqEv = &run4Events[i]
+			break
+		}
+	}
+	if reqEv == nil || reqEv.Request == nil {
+		t.Fatalf("missing EventModelRequest in run 4")
+	}
+	if !reflect.DeepEqual(reqEv.Request.Messages, p4.reqs[0].Messages) {
+		t.Errorf("ListEvents reconstructed request differs from actual provider request:\ngot:  %+v\nwant: %+v", reqEv.Request.Messages, p4.reqs[0].Messages)
+	}
+
+	// Verify ExportJSONL round-trip includes exact synthetic summary + ack + tail.
+	var exported bytes.Buffer
+	if err := store.ExportJSONL(ctx, st, "llm-comp-sess", &exported); err != nil {
+		t.Fatalf("ExportJSONL: %v", err)
+	}
+	foundRun4Req := false
+	for _, line := range strings.Split(strings.TrimSpace(exported.String()), "\n") {
+		var rec trace.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal exported line: %v", err)
+		}
+		if rec.RunID == rw4.RunID() && rec.Type == loop.EventModelRequest {
+			foundRun4Req = true
+			if !reflect.DeepEqual(rec.Request.Messages, p4.reqs[0].Messages) {
+				t.Errorf("ExportJSONL run 4 request differs from actual provider request")
+			}
+		}
+	}
+	if !foundRun4Req {
+		t.Errorf("did not find run 4 model_request in ExportJSONL output")
+	}
+}
+
+func TestLLMSummaryTailStartsWithRoleAssistant(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.CreateSession(ctx, store.Session{ID: "asst-tail-sess"}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	sig := []byte{0xaa, 0xbb, 0xcc}
+	rw, err := st.BeginRun(ctx, "asst-tail-sess", store.Run{Model: "gemini-test"}, []provider.Message{
+		provider.NewTextMessage(provider.RoleUser, "u1"),
+	})
+	if err != nil {
+		t.Fatalf("BeginRun: %v", err)
+	}
+	rw.Record(loop.Event{
+		Type: loop.EventModelResponse,
+		Step: 1,
+		Response: &provider.Response{
+			Model:      "gemini-test",
+			StopReason: provider.StopReasonEndTurn,
+			Message: provider.Message{
+				Role: provider.RoleAssistant,
+				Parts: []provider.Part{
+					{Kind: provider.PartThought, Text: "reasoning", ThoughtSignature: sig},
+					{Kind: provider.PartText, Text: "a1"},
+				},
+			},
+		},
+	})
+	if err := rw.Finish(ctx, loop.Result{Steps: 1, StopReason: loop.StopReasonCompleted}, nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	msgs, err := st.ListMessages(ctx, "asst-tail-sess")
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	// Anchor llm_summary through u1 (index 0), so tail starts with RoleAssistant a1 (index 1).
+	if _, err := st.SaveCompaction(ctx, store.Compaction{
+		SessionID:        "asst-tail-sess",
+		ThroughMessageID: msgs[0].ID,
+		Strategy:         store.CompactionStrategyLLMSummary,
+		SummaryText:      "Summary through u1",
+		Model:            "gemini-sum",
+	}); err != nil {
+		t.Fatalf("SaveCompaction: %v", err)
+	}
+
+	activeCtx, err := st.LoadActiveContext(ctx, "asst-tail-sess")
+	if err != nil {
+		t.Fatalf("LoadActiveContext: %v", err)
+	}
+	// Must be [Summary(RoleUser), a1(RoleAssistant)] — NO SummaryAck inserted.
+	if len(activeCtx.Messages) != 2 {
+		t.Fatalf("len(activeCtx.Messages) = %d, want 2", len(activeCtx.Messages))
+	}
+	assertGeminiAlternation(t, activeCtx.Messages)
+	if activeCtx.Messages[0].Role != provider.RoleUser || activeCtx.Messages[1].Role != provider.RoleAssistant {
+		t.Errorf("unexpected roles: %q, %q", activeCtx.Messages[0].Role, activeCtx.Messages[1].Role)
+	}
+	if activeCtx.Messages[1].Text() != "a1" || !bytes.Equal(activeCtx.Messages[1].Parts[0].ThoughtSignature, sig) {
+		t.Errorf("tail RoleAssistant message or ThoughtSignature corrupted: %+v", activeCtx.Messages[1])
+	}
+
+	// Resume and ensure zero synthetic rows inserted and ListEvents matches exactly.
+	u2 := provider.NewTextMessage(provider.RoleUser, "u2")
+	rw2, err := st.BeginRun(ctx, "asst-tail-sess", store.Run{Model: "gemini-test"}, []provider.Message{u2})
+	if err != nil {
+		t.Fatalf("BeginRun 2: %v", err)
+	}
+	p2 := &capturingProvider{
+		responses: []provider.Response{
+			{
+				Model:      "gemini-test",
+				StopReason: provider.StopReasonEndTurn,
+				Message:    provider.NewTextMessage(provider.RoleAssistant, "a2"),
+			},
+		},
+	}
+	runner2, err := loop.New(p2, nil, loop.Options{OnEvent: rw2.Record})
+	if err != nil {
+		t.Fatalf("loop.New 2: %v", err)
+	}
+	res2, err := runner2.Run(ctx, append(activeCtx.Messages, u2))
+	if err != nil {
+		t.Fatalf("runner2.Run: %v", err)
+	}
+	if err := rw2.Finish(ctx, res2, nil); err != nil {
+		t.Fatalf("rw2.Finish: %v", err)
+	}
+
+	var totalRows int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE session_id = ?`, "asst-tail-sess").Scan(&totalRows); err != nil {
+		t.Fatalf("count messages: %v", err)
+	}
+	if totalRows != 4 {
+		t.Fatalf("messages row count = %d, want 4", totalRows)
+	}
+
+	evs, err := st.ListEvents(ctx, "asst-tail-sess", rw2.RunID())
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	for _, ev := range evs {
+		if ev.Type == loop.EventModelRequest {
+			if !reflect.DeepEqual(ev.Request.Messages, p2.reqs[0].Messages) {
+				t.Errorf("ListEvents request mismatch for RoleAssistant-tail session")
+			}
+		}
+	}
+}

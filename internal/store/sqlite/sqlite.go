@@ -435,7 +435,15 @@ func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, i
 		return nil, err
 	}
 
-	var activeCompactionID int64
+	var parentID sql.NullInt64
+	if len(tracked) > 0 {
+		parentID = sql.NullInt64{Int64: tracked[len(tracked)-1].id, Valid: true}
+	}
+
+	var (
+		activeCompactionID int64
+		syntheticPrefix    []syntheticMessage
+	)
 	if len(tracked) > 0 {
 		compactions, err := listCompactions(ctx, tx, sessionID)
 		if err != nil {
@@ -447,7 +455,8 @@ func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, i
 		}
 		if chosen, throughIdx, found := selectDeepestCompaction(compactions, indexByID); found {
 			activeCompactionID = chosen.ID
-			if chosen.Strategy == store.CompactionStrategyToolPrune {
+			switch chosen.Strategy {
+			case store.CompactionStrategyToolPrune:
 				meta, err := compact.DecodeToolPruneMetadata(chosen.MetadataJSON)
 				if err != nil {
 					return nil, fmt.Errorf("sqlite: decode compaction %d metadata: %w", chosen.ID, err)
@@ -464,13 +473,24 @@ func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, i
 					}
 					tracked[i].partsJSON = prunedJSON
 				}
+			case store.CompactionStrategyLLMSummary:
+				summaryMsg := compact.FormatSummaryMessage(chosen.ThroughMessageID, chosen.SummaryText)
+				summaryJSON, err := encodeParts(summaryMsg.Parts)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: encode summary message for compaction %d: %w", chosen.ID, err)
+				}
+				ackMsg := compact.SummaryAckMessage()
+				ackJSON, err := encodeParts(ackMsg.Parts)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: encode summary ack message for compaction %d: %w", chosen.ID, err)
+				}
+				syntheticPrefix = []syntheticMessage{
+					{role: summaryMsg.Role, partsJSON: summaryJSON},
+					{role: ackMsg.Role, partsJSON: ackJSON},
+				}
+				tracked = append([]trackedMessage(nil), tracked[throughIdx+1:]...)
 			}
 		}
-	}
-
-	var parentID sql.NullInt64
-	if len(tracked) > 0 {
-		parentID = sql.NullInt64{Int64: tracked[len(tracked)-1].id, Valid: true}
 	}
 
 	nowStr := formatTime(run.StartedAt)
@@ -511,13 +531,14 @@ func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, i
 	}
 
 	return &runWriter{
-		store:        s,
-		sessionID:    sessionID,
-		run:          run,
-		compactionID: activeCompactionID,
-		lastMsgSeq:   lastSeq,
-		lastMsgID:    parentID,
-		tracked:      tracked,
+		store:           s,
+		sessionID:       sessionID,
+		run:             run,
+		compactionID:    activeCompactionID,
+		syntheticPrefix: syntheticPrefix,
+		lastMsgSeq:      lastSeq,
+		lastMsgID:       parentID,
+		tracked:         tracked,
 	}, nil
 }
 
@@ -687,7 +708,21 @@ func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) 
 				}
 				req.Tools = tools
 			}
-			if len(p.MessageIDs) > 0 {
+			if comp, ok := compactionsByID[p.CompactionID]; p.CompactionID > 0 && ok && comp.Strategy == store.CompactionStrategyLLMSummary {
+				tail := make([]provider.Message, 0, len(p.MessageIDs))
+				for _, mid := range p.MessageIDs {
+					raw, ok := msgsByID[mid]
+					if !ok {
+						return nil, fmt.Errorf("sqlite: missing message id %d for event seq %d", mid, rec.Seq)
+					}
+					msg, err := decodeMessage(raw.role, raw.partsJSON)
+					if err != nil {
+						return nil, fmt.Errorf("sqlite: decode message %d: %w", mid, err)
+					}
+					tail = append(tail, msg)
+				}
+				req.Messages = compact.ProjectLLMSummary(comp.ThroughMessageID, comp.SummaryText, tail)
+			} else if len(p.MessageIDs) > 0 {
 				var (
 					applyPrune   bool
 					maxToolBytes int
@@ -1157,6 +1192,11 @@ type trackedMessage struct {
 	partsJSON string
 }
 
+type syntheticMessage struct {
+	role      provider.Role
+	partsJSON string
+}
+
 type pendingToolBatch struct {
 	expected []provider.ToolCall
 	results  []*provider.ToolResult
@@ -1169,6 +1209,7 @@ type runWriter struct {
 	sessionID       string
 	run             store.Run
 	compactionID    int64
+	syntheticPrefix []syntheticMessage
 	runMetaCaptured bool
 	lastMsgSeq      int
 	lastMsgID       sql.NullInt64
@@ -1385,11 +1426,32 @@ func (w *runWriter) captureRunMetaLocked(ctx context.Context, req *provider.Requ
 }
 
 func (w *runWriter) resolveRequestMessageIDsLocked(ctx context.Context, msgs []provider.Message, ts time.Time) ([]int64, error) {
-	ids := make([]int64, len(msgs))
-	for i, msg := range msgs {
+	offset := 0
+	if len(w.syntheticPrefix) > 0 && len(msgs) > 0 {
+		p0, err := encodeParts(msgs[0].Parts)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: encode request message 0: %w", err)
+		}
+		if msgs[0].Role == w.syntheticPrefix[0].role && p0 == w.syntheticPrefix[0].partsJSON {
+			offset = 1
+			if len(w.syntheticPrefix) > 1 && len(msgs) > 1 {
+				p1, err := encodeParts(msgs[1].Parts)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: encode request message 1: %w", err)
+				}
+				if msgs[1].Role == w.syntheticPrefix[1].role && p1 == w.syntheticPrefix[1].partsJSON {
+					offset = 2
+				}
+			}
+		}
+	}
+
+	tailMsgs := msgs[offset:]
+	ids := make([]int64, len(tailMsgs))
+	for i, msg := range tailMsgs {
 		partsJSON, err := encodeParts(msg.Parts)
 		if err != nil {
-			return nil, fmt.Errorf("sqlite: encode request message %d: %w", i, err)
+			return nil, fmt.Errorf("sqlite: encode request message %d: %w", i+offset, err)
 		}
 		if i < len(w.tracked) && w.tracked[i].role == msg.Role && w.tracked[i].partsJSON == partsJSON {
 			ids[i] = w.tracked[i].id
@@ -1860,6 +1922,22 @@ func projectCompactedMessages(rawMsgs []store.StoredMessage, comp store.Compacti
 		}
 		projected, _ := compact.ApplyToolPrune(rawMsgs, comp.ThroughMessageID, meta.MaxToolBytes)
 		return projected, nil
+	case store.CompactionStrategyLLMSummary:
+		throughIdx := -1
+		for i, m := range rawMsgs {
+			if m.ID == comp.ThroughMessageID {
+				throughIdx = i
+				break
+			}
+		}
+		if throughIdx < 0 {
+			return nil, fmt.Errorf("sqlite: compaction %d through_message_id %d not found on active chain", comp.ID, comp.ThroughMessageID)
+		}
+		tail := make([]provider.Message, len(rawMsgs)-(throughIdx+1))
+		for i, m := range rawMsgs[throughIdx+1:] {
+			tail[i] = m.Message
+		}
+		return compact.ProjectLLMSummary(comp.ThroughMessageID, comp.SummaryText, tail), nil
 	default:
 		return nil, fmt.Errorf("sqlite: unsupported compaction strategy %q", comp.Strategy)
 	}

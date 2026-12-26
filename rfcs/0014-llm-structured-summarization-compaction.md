@@ -1,6 +1,6 @@
 # RFC-0014: LLM-Driven Structured Summarization Compaction
 
-- **Status**: Draft
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
@@ -68,6 +68,7 @@ func Summarize(
   2. **Key Decisions & Findings**
   3. **Files & Artifacts Touched**
   4. **Current State & Open Next Steps**
+- **Summarizer input format**: Format the pre-pruned messages (plus `[Previous Summary]` when stacking) into a single structured `RoleUser` transcript message (`[User]`, `[Assistant]`, `[ToolCall]`, `[ToolResult]`) so the summarizer call is immune to role-alternation edge cases and never mistakes history for a turn to answer directly.
 - **Pre-pruning summarizer input**: Before sending the prefix to the summarizer model, apply Tier 1 tool-output pruning in-memory so a single 200 KB file read does not blow up the summarization call itself.
 - **Stacked compaction (O(delta))**:
   - When `prev != nil && prev.Strategy == store.CompactionStrategyLLMSummary`: feed `[prev.SummaryText, messages(prev.ThroughMessageID < id <= newCutID)]` to the summarizer and set `ParentCompactionID = prev.ID`.
@@ -102,6 +103,7 @@ nano-harness sessions compact [--db <path>] [--strategy auto|prune|summarize] [-
 - **Provider / API error during summarization**: Return error cleanly with exit `1`; never persist a partial or empty `compactions` row.
 - **Empty summary response from model**: Reject as an error rather than persisting an empty summary that would erase prior context.
 - **Missing `GEMINI_API_KEY` on `--strategy summarize`**: Fail cleanly with the same actionable hint as `main.go` (`set GEMINI_API_KEY in environment or .env`).
+- **Shadowing guard**: If an active `llm_summary` checkpoint already exists on the active chain, manual `--strategy prune` returns an actionable error (recommending `--strategy summarize` or `auto`) instead of shadowing the earlier summary; `--strategy auto` escalates directly to `summarize` for O(delta) folding.
 - **No new messages since previous `llm_summary`**: Detect no-op (`newCutID <= prev.ThroughMessageID`), skip LLM call, and report `Nothing new to compact.` with exit `0`.
 
 ## 5. Alternatives & Trade-offs
@@ -121,19 +123,28 @@ nano-harness sessions compact [--db <path>] [--strategy auto|prune|summarize] [-
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits `0` with zero warnings.
-- [ ] `go test -race -count=1 ./...` passes completely offline.
-- [ ] Stacked summarization test verifies:
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits `0` with zero warnings.
+- [x] `go test -race -count=1 ./...` passes completely offline.
+- [x] Stacked summarization test verifies:
   1. First compaction summarizes `m1..mN` into `C1`; second compaction folds `C1.SummaryText` + `m(N+1)..mM` into `C2` (`parent_compaction_id = C1.id`) without re-reading `m1..mN`.
   2. `store.LoadHistory` still returns all raw messages `m1..end` verbatim.
   3. `store.LoadActiveContext` produces valid alternating roles for Gemini whether the tail starts with `RoleUser` or `RoleAssistant`, preserving tail `ThoughtSignature`s.
-- [ ] CLI tests verify `sessions compact --strategy summarize`, `--strategy auto`, `--dry-run` (zero LLM calls), and error handling on provider failure (zero DB writes).
+- [x] CLI tests verify `sessions compact --strategy summarize`, `--strategy auto`, `--dry-run` (zero LLM calls), and error handling on provider failure (zero DB writes).
 
 ## 8. Open Questions
 
-- [ ] For `sessions compact --strategy auto`, what concrete heuristic should decide when Tier 1 (`prune`) is "enough" vs. escalating to Tier 2 (`summarize`)? *(Proposed: run Tier 1 first if it saves at least 20% of estimated tokens or brings context under the default budget; otherwise run Tier 2.)*
+- [x] For `sessions compact --strategy auto`, what concrete heuristic should decide when Tier 1 (`prune`) is "enough" vs. escalating to Tier 2 (`summarize`)? *(Resolved: run Tier 1 first if it saves at least 20% of estimated tokens; otherwise escalate to Tier 2. `--strategy auto` is the new default.)*
+- [x] What should happen if a user runs `--strategy prune` on a session that already has an active `llm_summary` checkpoint? *(Resolved: return an actionable error recommending `--strategy summarize` or `auto` so an earlier summary is never shadowed; `--strategy auto` goes directly to `summarize` for O(delta) folding.)*
+- [x] Should the summarizer receive a single formatted `RoleUser` transcript message or raw multi-turn `[]provider.Message`? *(Resolved: single structured `RoleUser` transcript message after in-memory Tier 1 pre-pruning.)*
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Added files**:
+  - `internal/compact/summarize.go` & `summarize_test.go`: Tier 2 structured LLM summarizer with 4-section built-in handoff prompt, `Tools: nil`, in-memory Tier 1 pre-pruning, single `RoleUser` transcript input, O(delta) stacked compaction (`parent_compaction_id`), `ProjectLLMSummary` / `FormatSummaryMessage` / `SummaryAckMessage` projection helpers, no-op detection, and accurate before/after token estimates.
+- **Modified files**:
+  - `internal/store/sqlite/sqlite.go` & `compaction_test.go`: zero schema changes; added `llm_summary` projection in `LoadActiveContext` with Gemini role-alternation safety (`RoleAssistant` ack when tail starts with `RoleUser`), synthetic prefix skipping in `BeginRun`/`runWriter.resolveRequestMessageIDsLocked` (zero synthetic rows persisted in `messages`), and `ListEvents`/`ExportJSONL` request reconstruction.
+  - `cmd/nano-harness/main.go`, `sessions.go`, & `sessions_compact_test.go`: threaded `providerFactory` into `runSessions`, added `--strategy auto|prune|summarize` (default `auto` with 20% Tier 1 threshold), `--model`, `--env-file`, `--dry-run` (zero LLM calls/DB writes), shadowing guard on `--strategy prune` after `llm_summary`, and actionable `ErrMissingAPIKey`/provider failure handling.
+  - `README.md`: documented `--strategy auto|prune|summarize` and `--model` examples.
+- **Verification**: `gofmt -l .` (clean), `go vet ./...` (exit 0), `go test -race -count=1 ./...` (all 10 packages passed offline).
+- **Next**: Proceed to [RFC-0015](./0015-automatic-and-mid-loop-compaction.md) for automatic pre-run and mid-loop context compaction.
