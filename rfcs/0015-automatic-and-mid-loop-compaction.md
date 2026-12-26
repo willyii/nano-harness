@@ -1,6 +1,6 @@
 # RFC-0015: Automatic & Mid-Loop Context Compaction
 
-- **Status**: Draft
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
@@ -77,9 +77,10 @@ Implements `loop.Compactor` with two modes:
    - Mid-loop: `lastUsage.InputTokens + lastUsage.OutputTokens + estimate(newlyAppendedMessages)`.
    - Pre-run: `estimate(activeContext.Messages)` (or last run's `InputTokens` if no compaction occurred since).
 2. Trigger when `estimatedTokens >= int(float64(contextLimit) * threshold)` (defaults: `contextLimit = 128000`, `threshold = 0.75`).
-3. Cascade:
+3. Cascade & Progressive Cut Boundary:
+   - Cut boundary selection: start with standard turn-based `FindCutBoundary(messages, keepTurns=4)`. In mid-loop mode, if no turn boundary is available (e.g., a single long tool-heavy turn) or compacting at the turn boundary still leaves estimated tokens at or above the trigger threshold, fall back progressively to intra-turn step-pair boundaries (`FindIntraTurnCutBoundary(messages, keepRecentSteps=2)`, then `keepRecentSteps=1` if still over threshold), preserving all protocol invariants (`PartToolCall`/`RoleTool` atomicity, no `RoleTool` at tail start, verbatim `PartThought`/`ThoughtSignature`).
    - Step A: Attempt **Tier 1 (`tool_prune`)**. If the resulting estimated tokens drop below the trigger threshold, persist/apply Tier 1 and return (zero LLM cost).
-   - Step B: If still above threshold, run **Tier 2 (`llm_summary`)** and persist/apply.
+   - Step B: If still above threshold, run **Tier 2 (`llm_summary`)** (with a safe input size cap on the formatted summarizer transcript so the summarizer call itself cannot overflow the context window, preserving `[Previous Summary]` and newest delta if truncation is ever required) and persist/apply.
 4. **Cooldown / anti-thrashing guard**: Never run more than once on the same cut boundary; if compaction cannot reduce tokens further (e.g., a single giant user prompt), continue the run without infinite retry loops.
 
 ### Configuration, CLI & Observability
@@ -118,22 +119,32 @@ Implements `loop.Compactor` with two modes:
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits `0` with zero warnings.
-- [ ] `go test -race -count=1 ./...` passes completely offline.
-- [ ] `internal/loop` has zero imports of `internal/store` or `database/sql`.
-- [ ] Mid-loop auto-compaction test verifies:
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits `0` with zero warnings.
+- [x] `go test -race -count=1 ./...` passes completely offline.
+- [x] `internal/loop` has zero imports of `internal/store` or `database/sql`.
+- [x] Mid-loop auto-compaction test verifies:
   1. A multi-step tool run exceeding `--context-limit` triggers Tier 1 pruning first and escalates to Tier 2 summarization only when still over budget.
   2. The compaction checkpoint is persisted in SQLite and automatically active on the next `--session` resume.
   3. `store.LoadHistory` retains all raw messages and tool outputs verbatim.
   4. `EventContextCompacted` is recorded in `events` and survives `sessions export` / `sessions import` round-trip.
-- [ ] `--no-auto-compact` disables automatic compaction completely.
+- [x] `--no-auto-compact` disables automatic compaction completely.
 
 ## 8. Open Questions
 
-- [ ] What default `NANO_HARNESS_CONTEXT_LIMIT` and `NANO_HARNESS_COMPACT_THRESHOLD` should we ship? *(Proposed: `128000` tokens and `0.75` threshold, easily overridden via env or `--context-limit`.)*
-- [ ] If mid-loop Tier 2 LLM summarization fails transiently, should we fall back to continuing the run (with Tier 1 pruning if available) and warn, or abort the run? *(Proposed: warn and continue best-effort so a transient summarizer hiccup does not discard work in progress.)*
+- [x] What default `NANO_HARNESS_CONTEXT_LIMIT` and `NANO_HARNESS_COMPACT_THRESHOLD` should we ship? *(Resolved: `128000` tokens and `0.75` threshold, easily overridden via env or `--context-limit`.)*
+- [x] If mid-loop Tier 2 LLM summarization fails transiently, should we fall back to continuing the run (with Tier 1 pruning if available) and warn, or abort the run? *(Resolved: best-effort warn to stderr and continue with Tier 1 pruned or uncompacted context without corrupting SQLite or in-flight messages.)*
+- [x] How should mid-loop compaction handle single-turn marathon tool runs or oversized tails? *(Resolved: progressive cut boundary `keepTurns=4` → intra-turn `keepRecentSteps=2` → `keepRecentSteps=1`, plus a safe input size cap on the summarizer transcript to prevent summarizer self-overflow.)*
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Added files**:
+  - `internal/compact/auto.go` & `auto_test.go`: `AutoCompactor` implementing `loop.Compactor` in both SQLite-backed and in-memory modes, with hybrid token estimation, progressive cut boundaries (`keepTurns=4` → intra-turn `keepRecentSteps=2` → `keepRecentSteps=1`), Tier 1 → Tier 2 cascade, `llm_summary` shadowing guard, cooldown anti-thrashing guard, and best-effort Tier 2 error fallback.
+  - `internal/loop/compactor_test.go`, `internal/store/sqlite/auto_compaction_test.go`, `cmd/nano-harness/auto_compact_test.go`: offline unit and end-to-end tests.
+- **Modified files**:
+  - `internal/loop/events.go` & `loop.go`: added `EventContextCompacted`, `CompactionInfo`, `CompactionMeta`, `Compactor` interface, `Options.Compactor`, `Event.Compaction`, and unified pre-run + mid-loop hook with zero DB/store/compact imports.
+  - `internal/compact/boundary.go` & `summarize.go`: added `FindCutIndex`, `FindIntraTurnCutBoundary`, `FindIntraTurnCutIndex`, and UTF-8-safe `MaxInputBytes` transcript capping preserving `[Previous Summary]` and newest delta.
+  - `internal/store/store.go`, `interop.go`, `internal/trace/trace.go`, `internal/store/sqlite/sqlite.go`: added `Compaction` on `EventRecord` / `trace.Record`, `RunWriter.SetActiveCompaction` live mid-run switch, and `context_compacted` persistence & JSONL export/import round-trip (zero schema changes).
+  - `internal/config/config.go`, `config_test.go`, `cmd/nano-harness/main.go`, `.env.example`, `README.md`: added `NANO_HARNESS_CONTEXT_LIMIT` (`128000`), `NANO_HARNESS_COMPACT_THRESHOLD` (`0.75`), `--context-limit`, `--no-auto-compact`, and `--verbose` compaction logs.
+- **Verification**: `gofmt -l .` (clean), `go vet ./...` (exit 0), `go test -race -count=1 ./...` (all 10 packages passed offline), `go list -f '{{.Imports}}' ./internal/loop` verified zero DB/store/compact imports.
+- **Follow-up**: Long-horizon context engineering directions (observation offloading, pinned scratchpad, file-read dedup, subagent isolation) captured in [RFC-0016](./0016-long-horizon-context-engineering.md).

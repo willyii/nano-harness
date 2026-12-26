@@ -20,9 +20,10 @@ import (
 )
 
 var (
-	_ store.Store           = (*Store)(nil)
-	_ store.SessionImporter = (*Store)(nil)
-	_ store.RunWriter       = (*runWriter)(nil)
+	_ store.Store                      = (*Store)(nil)
+	_ store.SessionImporter            = (*Store)(nil)
+	_ store.RunWriter                  = (*runWriter)(nil)
+	_ compact.ActiveCompactionNotifier = (*runWriter)(nil)
 )
 
 // Store implements store.Store backed by a local SQLite database.
@@ -799,6 +800,13 @@ func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) 
 			}
 			rec.ToolResult = p.ToolResult
 
+		case loop.EventContextCompacted:
+			var p contextCompactedPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+				return nil, fmt.Errorf("sqlite: decode context_compacted payload: %w", err)
+			}
+			rec.Compaction = p.Compaction
+
 		case loop.EventRunCompleted:
 			var p runCompletedPayload
 			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
@@ -1072,6 +1080,13 @@ func (s *Store) ImportSession(ctx context.Context, data store.ImportedSession) (
 			}
 			payloadJSON = string(b)
 
+		case loop.EventContextCompacted:
+			b, err := json.Marshal(contextCompactedPayload{Compaction: ev.Compaction})
+			if err != nil {
+				return store.Session{}, fmt.Errorf("sqlite: marshal imported context_compacted payload: %w", err)
+			}
+			payloadJSON = string(b)
+
 		case loop.EventRunCompleted:
 			b, err := json.Marshal(runCompletedPayload{
 				StopReason: ev.StopReason,
@@ -1230,6 +1245,108 @@ func (w *runWriter) Err() error {
 	return w.err
 }
 
+// SetActiveCompaction switches the active compaction checkpoint mid-run and
+// re-projects the in-memory tracked messages and synthetic prefix without
+// inserting pruned or synthetic rows into the raw messages table.
+func (w *runWriter) SetActiveCompaction(ctx context.Context, compactionID int64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.err != nil {
+		return w.err
+	}
+	if w.finished {
+		return errors.New("sqlite: run writer already finished")
+	}
+	return w.setActiveCompactionLocked(ctx, compactionID)
+}
+
+func (w *runWriter) setActiveCompactionLocked(ctx context.Context, compactionID int64) error {
+	if compactionID <= 0 {
+		return errors.New("sqlite: compaction_id must be > 0")
+	}
+	if compactionID == w.compactionID {
+		return nil
+	}
+
+	compactions, err := listCompactions(ctx, w.store.db, w.sessionID)
+	if err != nil {
+		return err
+	}
+	var (
+		chosen store.Compaction
+		found  bool
+	)
+	for _, c := range compactions {
+		if c.ID == compactionID {
+			chosen = c
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("sqlite: compaction %d not found for session %q", compactionID, w.sessionID)
+	}
+
+	tracked, _, err := loadActiveMessages(ctx, w.store.db, w.sessionID)
+	if err != nil {
+		return err
+	}
+	throughIdx := -1
+	for i, tm := range tracked {
+		if tm.id == chosen.ThroughMessageID {
+			throughIdx = i
+			break
+		}
+	}
+	if throughIdx < 0 {
+		return fmt.Errorf("sqlite: compaction %d through_message_id %d not on active chain", chosen.ID, chosen.ThroughMessageID)
+	}
+
+	switch chosen.Strategy {
+	case store.CompactionStrategyToolPrune:
+		meta, err := compact.DecodeToolPruneMetadata(chosen.MetadataJSON)
+		if err != nil {
+			return fmt.Errorf("sqlite: decode compaction %d metadata: %w", chosen.ID, err)
+		}
+		for i := 0; i <= throughIdx; i++ {
+			msg, err := decodeMessage(tracked[i].role, tracked[i].partsJSON)
+			if err != nil {
+				return fmt.Errorf("sqlite: decode message %d for compaction projection: %w", tracked[i].id, err)
+			}
+			prunedMsg, _ := compact.PruneMessage(msg, meta.MaxToolBytes)
+			prunedJSON, err := encodeParts(prunedMsg.Parts)
+			if err != nil {
+				return fmt.Errorf("sqlite: encode pruned message %d: %w", tracked[i].id, err)
+			}
+			tracked[i].partsJSON = prunedJSON
+		}
+		w.compactionID = chosen.ID
+		w.syntheticPrefix = nil
+		w.tracked = tracked
+	case store.CompactionStrategyLLMSummary:
+		summaryMsg := compact.FormatSummaryMessage(chosen.ThroughMessageID, chosen.SummaryText)
+		summaryJSON, err := encodeParts(summaryMsg.Parts)
+		if err != nil {
+			return fmt.Errorf("sqlite: encode summary message for compaction %d: %w", chosen.ID, err)
+		}
+		ackMsg := compact.SummaryAckMessage()
+		ackJSON, err := encodeParts(ackMsg.Parts)
+		if err != nil {
+			return fmt.Errorf("sqlite: encode summary ack message for compaction %d: %w", chosen.ID, err)
+		}
+		w.compactionID = chosen.ID
+		w.syntheticPrefix = []syntheticMessage{
+			{role: summaryMsg.Role, partsJSON: summaryJSON},
+			{role: ackMsg.Role, partsJSON: ackJSON},
+		}
+		w.tracked = append([]trackedMessage(nil), tracked[throughIdx+1:]...)
+	default:
+		return fmt.Errorf("sqlite: unsupported compaction strategy %q", chosen.Strategy)
+	}
+	return nil
+}
+
 func (w *runWriter) Record(ev loop.Event) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1324,6 +1441,18 @@ func (w *runWriter) recordLocked(ev loop.Event, ts time.Time) error {
 		b, err := json.Marshal(toolCallResultPayload{ToolResult: ev.ToolResult})
 		if err != nil {
 			return fmt.Errorf("sqlite: marshal tool_call_result payload: %w", err)
+		}
+		payloadJSON = string(b)
+
+	case loop.EventContextCompacted:
+		if ev.Compaction != nil && ev.Compaction.CompactionID > 0 && ev.Compaction.CompactionID != w.compactionID {
+			if err := w.setActiveCompactionLocked(ctx, ev.Compaction.CompactionID); err != nil {
+				return err
+			}
+		}
+		b, err := json.Marshal(contextCompactedPayload{Compaction: ev.Compaction})
+		if err != nil {
+			return fmt.Errorf("sqlite: marshal context_compacted payload: %w", err)
 		}
 		payloadJSON = string(b)
 
@@ -1640,6 +1769,10 @@ type toolCallStartPayload struct {
 
 type toolCallResultPayload struct {
 	ToolResult *provider.ToolResult `json:"tool_result,omitempty"`
+}
+
+type contextCompactedPayload struct {
+	Compaction *loop.CompactionInfo `json:"compaction,omitempty"`
 }
 
 type runCompletedPayload struct {

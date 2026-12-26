@@ -91,6 +91,7 @@ type EventRecord struct {
 	Response   *provider.Response
 	ToolCall   *provider.ToolCall
 	ToolResult *provider.ToolResult
+	Compaction *loop.CompactionInfo
 	StopReason loop.StopReason
 	Error      string
 }

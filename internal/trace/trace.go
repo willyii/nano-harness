@@ -33,6 +33,7 @@ type Record struct {
 	Response      *provider.Response   `json:"response,omitempty"`
 	ToolCall      *provider.ToolCall   `json:"tool_call,omitempty"`
 	ToolResult    *provider.ToolResult `json:"tool_result,omitempty"`
+	Compaction    *loop.CompactionInfo `json:"compaction,omitempty"`
 	StopReason    loop.StopReason      `json:"stop_reason,omitempty"`
 	Error         string               `json:"error,omitempty"`
 }
@@ -135,6 +136,7 @@ func (w *Writer) Record(ev loop.Event) {
 		Response:      ev.Response,
 		ToolCall:      ev.ToolCall,
 		ToolResult:    ev.ToolResult,
+		Compaction:    ev.Compaction,
 		StopReason:    ev.StopReason,
 	}
 	if ev.Err != nil {

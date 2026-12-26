@@ -3,18 +3,29 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
+
+// ErrInvalidConfig indicates a configuration value failed validation.
+var ErrInvalidConfig = errors.New("config: invalid configuration")
 
 const (
 	// DefaultGeminiModel is the default Gemini model used when GEMINI_MODEL is unset or empty.
 	DefaultGeminiModel = "gemini-3.5-flash-lite"
+	// DefaultContextLimit is the default context token budget for automatic compaction.
+	DefaultContextLimit = 128000
+	// DefaultCompactThreshold is the default fraction of ContextLimit that triggers auto-compaction.
+	DefaultCompactThreshold = 0.75
 
-	envGeminiAPIKey  = "GEMINI_API_KEY"
-	envGeminiModel   = "GEMINI_MODEL"
-	envNanoHarnessDB = "NANO_HARNESS_DB"
+	envGeminiAPIKey     = "GEMINI_API_KEY"
+	envGeminiModel      = "GEMINI_MODEL"
+	envNanoHarnessDB    = "NANO_HARNESS_DB"
+	envContextLimit     = "NANO_HARNESS_CONTEXT_LIMIT"
+	envCompactThreshold = "NANO_HARNESS_COMPACT_THRESHOLD"
 
 	redactedValue = "[REDACTED]"
 )
@@ -23,31 +34,37 @@ var userHomeDir = os.UserHomeDir
 
 // Config holds runtime configuration loaded from the environment.
 type Config struct {
-	GeminiAPIKey string
-	DefaultModel string
-	WorkDir      string
-	DBPath       string
+	GeminiAPIKey     string
+	DefaultModel     string
+	WorkDir          string
+	DBPath           string
+	ContextLimit     int
+	CompactThreshold float64
 }
 
 // String returns a safe string representation of Config with secrets redacted.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q}",
+		"Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q, ContextLimit:%d, CompactThreshold:%g}",
 		c.redactedAPIKey(),
 		c.DefaultModel,
 		c.WorkDir,
 		c.DBPath,
+		c.ContextLimit,
+		c.CompactThreshold,
 	)
 }
 
 // GoString returns a safe Go-syntax representation of Config with secrets redacted.
 func (c Config) GoString() string {
 	return fmt.Sprintf(
-		"config.Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q}",
+		"config.Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q, ContextLimit:%d, CompactThreshold:%g}",
 		c.redactedAPIKey(),
 		c.DefaultModel,
 		c.WorkDir,
 		c.DBPath,
+		c.ContextLimit,
+		c.CompactThreshold,
 	)
 }
 
@@ -82,11 +99,31 @@ func Load(envFile string) (Config, error) {
 		dbPath = defaultDBPath()
 	}
 
+	contextLimit := DefaultContextLimit
+	if rawLimit, ok := lookupEnv(envContextLimit, fileValues); ok && strings.TrimSpace(rawLimit) != "" {
+		parsed, err := strconv.Atoi(strings.TrimSpace(rawLimit))
+		if err != nil || parsed <= 0 {
+			return Config{}, fmt.Errorf("%w: %s must be a positive integer, got %q", ErrInvalidConfig, envContextLimit, rawLimit)
+		}
+		contextLimit = parsed
+	}
+
+	compactThreshold := DefaultCompactThreshold
+	if rawThreshold, ok := lookupEnv(envCompactThreshold, fileValues); ok && strings.TrimSpace(rawThreshold) != "" {
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(rawThreshold), 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0.1 || parsed > 0.99 {
+			return Config{}, fmt.Errorf("%w: %s must be in (0.1, 0.99], got %q", ErrInvalidConfig, envCompactThreshold, rawThreshold)
+		}
+		compactThreshold = parsed
+	}
+
 	return Config{
-		GeminiAPIKey: apiKey,
-		DefaultModel: model,
-		WorkDir:      workDir,
-		DBPath:       dbPath,
+		GeminiAPIKey:     apiKey,
+		DefaultModel:     model,
+		WorkDir:          workDir,
+		DBPath:           dbPath,
+		ContextLimit:     contextLimit,
+		CompactThreshold: compactThreshold,
 	}, nil
 }
 

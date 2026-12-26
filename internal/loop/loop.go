@@ -27,6 +27,19 @@ type ToolExecutor interface {
 	Execute(ctx context.Context, call provider.ToolCall) provider.ToolResult
 }
 
+// CompactionMeta carries loop state into a Compactor invocation.
+type CompactionMeta struct {
+	Step      int
+	LastUsage provider.Usage // usage from the most recent model response (zero before step 1)
+}
+
+// Compactor optionally compacts the in-flight conversation messages before the
+// next model request (pre-run with Step=0, and mid-loop after tool results are
+// appended). Returning info == nil indicates no compaction was applied.
+type Compactor interface {
+	Compact(ctx context.Context, messages []provider.Message, meta CompactionMeta) (next []provider.Message, info *CompactionInfo, err error)
+}
+
 // DefaultMaxSteps is the default turn limit applied when Options.MaxSteps <= 0.
 const DefaultMaxSteps = 15
 
@@ -51,6 +64,7 @@ type Options struct {
 	Temperature   *float32
 	MaxTokens     int32
 	OnEvent       EventHandler // optional observer callback
+	Compactor     Compactor    // optional pre-run & mid-loop context compactor
 }
 
 // Result holds the outcome and full transcript of a Runner.Run execution.
@@ -115,6 +129,54 @@ func (r *Runner) Run(ctx context.Context, history []provider.Message) (Result, e
 		Type: EventRunStarted,
 		Step: 0,
 	})
+
+	if r.opts.Compactor != nil {
+		if err := ctx.Err(); err != nil {
+			res := Result{
+				Messages:   messages,
+				Steps:      completedSteps,
+				StopReason: StopReasonCanceled,
+				Usage:      totalUsage,
+			}
+			emit(Event{
+				Type:       EventRunCompleted,
+				Step:       completedSteps,
+				StopReason: StopReasonCanceled,
+				Err:        err,
+			})
+			return res, err
+		}
+		next, info, err := r.opts.Compactor.Compact(ctx, cloneMessages(messages), CompactionMeta{Step: 0})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				cancelErr := ctx.Err()
+				if cancelErr == nil {
+					cancelErr = err
+				}
+				res := Result{
+					Messages:   messages,
+					Steps:      completedSteps,
+					StopReason: StopReasonCanceled,
+					Usage:      totalUsage,
+				}
+				emit(Event{
+					Type:       EventRunCompleted,
+					Step:       completedSteps,
+					StopReason: StopReasonCanceled,
+					Err:        cancelErr,
+				})
+				return res, cancelErr
+			}
+		} else if info != nil && len(next) > 0 {
+			messages = cloneMessages(next)
+			infoCopy := *info
+			emit(Event{
+				Type:       EventContextCompacted,
+				Step:       0,
+				Compaction: &infoCopy,
+			})
+		}
+	}
 
 	for step := 1; step <= r.opts.MaxSteps; step++ {
 		if err := ctx.Err(); err != nil {
@@ -210,6 +272,42 @@ func (r *Runner) Run(ctx context.Context, history []provider.Message) (Result, e
 				Err:        err,
 			})
 			return res, err
+		}
+
+		if r.opts.Compactor != nil && step < r.opts.MaxSteps {
+			next, info, err := r.opts.Compactor.Compact(ctx, cloneMessages(messages), CompactionMeta{
+				Step:      step,
+				LastUsage: resp.Usage,
+			})
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					cancelErr := ctx.Err()
+					if cancelErr == nil {
+						cancelErr = err
+					}
+					res := Result{
+						Messages:   messages,
+						Steps:      completedSteps,
+						StopReason: StopReasonCanceled,
+						Usage:      totalUsage,
+					}
+					emit(Event{
+						Type:       EventRunCompleted,
+						Step:       step,
+						StopReason: StopReasonCanceled,
+						Err:        cancelErr,
+					})
+					return res, cancelErr
+				}
+			} else if info != nil && len(next) > 0 {
+				messages = cloneMessages(next)
+				infoCopy := *info
+				emit(Event{
+					Type:       EventContextCompacted,
+					Step:       step,
+					Compaction: &infoCopy,
+				})
+			}
 		}
 	}
 

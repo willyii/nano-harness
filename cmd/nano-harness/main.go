@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/WillYii/nano-harness/internal/compact"
 	"github.com/WillYii/nano-harness/internal/config"
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
@@ -82,6 +83,8 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	tracePath := fs.String("trace", "", "Append structured JSONL trajectory events to the given file path")
 	sessionArg := fs.String("session", "", "Session ID (SQLite) or .jsonl file path for multi-turn persistence")
 	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
+	contextLimit := fs.Int("context-limit", 0, "Context token budget for automatic compaction (overrides NANO_HARNESS_CONTEXT_LIMIT)")
+	noAutoCompact := fs.Bool("no-auto-compact", false, "Disable automatic pre-run and mid-loop context compaction")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n")
@@ -109,11 +112,20 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	}
 
 	sessionSet := false
+	contextLimitSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "session" {
+		switch f.Name {
+		case "session":
 			sessionSet = true
+		case "context-limit":
+			contextLimitSet = true
 		}
 	})
+
+	if contextLimitSet && *contextLimit <= 0 {
+		fmt.Fprintf(stderr, "error: --context-limit must be greater than 0\n")
+		return 2
+	}
 
 	trPath := strings.TrimSpace(*tracePath)
 	mode := sessionModeNone
@@ -143,6 +155,9 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	cfg, err := config.Load(*envFile)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
+		if errors.Is(err, config.ErrInvalidConfig) {
+			return 2
+		}
 		return 1
 	}
 
@@ -153,6 +168,10 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	effectiveDBPath := cfg.DBPath
 	if d := strings.TrimSpace(*dbPath); d != "" {
 		effectiveDBPath = d
+	}
+	effectiveContextLimit := cfg.ContextLimit
+	if contextLimitSet {
+		effectiveContextLimit = *contextLimit
 	}
 
 	if *prompt == "" && mode == sessionModeNone {
@@ -322,13 +341,42 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 				}
 				fmt.Fprintf(stderr, "[step %d] tool_result %s (%s)\n", ev.Step, ev.ToolResult.Name, status)
 			}
+		case loop.EventContextCompacted:
+			if *verbose && ev.Compaction != nil {
+				fmt.Fprintf(stderr, "[step %d] context_compacted strategy=%s tokens=%d->%d\n",
+					ev.Step, ev.Compaction.Strategy, ev.Compaction.TokensBefore, ev.Compaction.TokensAfter)
+			}
 		}
 	}
 
+	var compactor loop.Compactor
+	if !*noAutoCompact && !(mode == sessionModeNone && *noTools) {
+		autoOpts := compact.AutoOptions{
+			Provider:     p,
+			Model:        strings.TrimSpace(*modelOverride),
+			ContextLimit: effectiveContextLimit,
+			Threshold:    cfg.CompactThreshold,
+		}
+		if mode == sessionModeSQLite {
+			autoOpts.Store = sessionStore
+			autoOpts.SessionID = sessionID
+			if notifier, ok := runWriter.(compact.ActiveCompactionNotifier); ok {
+				autoOpts.RunWriter = notifier
+			}
+		}
+		if *verbose {
+			autoOpts.OnWarning = func(msg string) {
+				fmt.Fprintf(stderr, "warning: %s\n", msg)
+			}
+		}
+		compactor = compact.NewAutoCompactor(autoOpts)
+	}
+
 	runner, err := loop.New(p, tools, loop.Options{
-		Model:    strings.TrimSpace(*modelOverride),
-		MaxSteps: *maxSteps,
-		OnEvent:  onEvent,
+		Model:     strings.TrimSpace(*modelOverride),
+		MaxSteps:  *maxSteps,
+		OnEvent:   onEvent,
+		Compactor: compactor,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)

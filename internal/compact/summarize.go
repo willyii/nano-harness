@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/store"
@@ -13,6 +14,13 @@ import (
 
 // DefaultMaxOutputTokens is the default output token cap for LLM summarization.
 const DefaultMaxOutputTokens = 2048
+
+// DefaultMaxInputBytes is the default safety cap on the formatted summarizer
+// transcript in bytes (~60k tokens) so the summarizer call itself cannot
+// overflow the model's context window.
+const DefaultMaxInputBytes = 180000
+
+const transcriptTruncatedMarker = "[... earlier transcript truncated to fit summarizer input limit ...]\n\n"
 
 // AutoPruneMinSavingsPercent is the minimum estimated token reduction percentage
 // required for --strategy auto to accept Tier 1 tool_prune without escalating to
@@ -36,10 +44,12 @@ Rules:
 
 // SummarizeOptions configures Tier 2 LLM-driven structured summarization.
 type SummarizeOptions struct {
-	Model           string // optional summarizer model override
-	KeepTurns       int    // recent turns kept verbatim (default: DefaultKeepTurns)
-	MaxToolBytes    int    // prune huge tool outputs before sending to summarizer (default: DefaultMaxToolBytes)
-	MaxOutputTokens int    // cap summary size (default: DefaultMaxOutputTokens)
+	Model            string // optional summarizer model override
+	KeepTurns        int    // recent turns kept verbatim (default: DefaultKeepTurns)
+	ThroughMessageID int64  // optional explicit cut boundary ID (overrides KeepTurns when > 0)
+	MaxToolBytes     int    // prune huge tool outputs before sending to summarizer (default: DefaultMaxToolBytes)
+	MaxOutputTokens  int    // cap summary size (default: DefaultMaxOutputTokens)
+	MaxInputBytes    int    // cap formatted summarizer transcript bytes (default: DefaultMaxInputBytes)
 }
 
 // SummarizeResult describes the outcome of Summarize.
@@ -116,6 +126,10 @@ func PlanSummarize(messages []store.StoredMessage, prev *store.Compaction, opts 
 	if maxToolBytes <= 0 {
 		maxToolBytes = DefaultMaxToolBytes
 	}
+	maxInputBytes := opts.MaxInputBytes
+	if maxInputBytes <= 0 {
+		maxInputBytes = DefaultMaxInputBytes
+	}
 
 	tokensBefore, err := estimateActiveContextTokens(messages, prev)
 	if err != nil {
@@ -127,7 +141,16 @@ func PlanSummarize(messages []store.StoredMessage, prev *store.Compaction, opts 
 		parentID = prev.ID
 	}
 
-	cutID, ok := FindCutBoundary(messages, keepTurns)
+	var (
+		cutID int64
+		ok    bool
+	)
+	if opts.ThroughMessageID > 0 {
+		cutID = opts.ThroughMessageID
+		ok = true
+	} else {
+		cutID, ok = FindCutBoundary(messages, keepTurns)
+	}
 	if !ok {
 		return SummarizePlan{
 			ParentCompactionID: parentID,
@@ -194,7 +217,7 @@ func PlanSummarize(messages []store.StoredMessage, prev *store.Compaction, opts 
 		prePruned[i] = pruned
 	}
 
-	transcriptMsg := formatTranscriptMessage(prevSummary, prePruned)
+	transcriptMsg := formatTranscriptMessage(prevSummary, prePruned, maxInputBytes)
 	tail := cloneStoredMessages(messages[cutIdx+1:])
 
 	return SummarizePlan{
@@ -308,15 +331,15 @@ func estimateActiveContextTokens(messages []store.StoredMessage, prev *store.Com
 	}
 }
 
-func formatTranscriptMessage(prevSummary string, msgs []provider.Message) provider.Message {
-	var b strings.Builder
+func formatTranscriptMessage(prevSummary string, msgs []provider.Message, maxInputBytes int) provider.Message {
+	var header string
 	if prevSummary != "" {
-		b.WriteString("[Previous Summary]\n")
-		b.WriteString(prevSummary)
-		b.WriteString("\n\n")
+		header = "[Previous Summary]\n" + prevSummary + "\n\n"
 	}
 
+	blocks := make([]string, 0, len(msgs))
 	for _, msg := range msgs {
+		var b strings.Builder
 		switch msg.Role {
 		case provider.RoleUser:
 			if text := strings.TrimSpace(msg.Text()); text != "" {
@@ -365,7 +388,92 @@ func formatTranscriptMessage(prevSummary string, msgs []provider.Message) provid
 				}
 			}
 		}
+		if b.Len() > 0 {
+			blocks = append(blocks, b.String())
+		}
 	}
 
+	totalLen := len(header)
+	for _, blk := range blocks {
+		totalLen += len(blk)
+	}
+
+	if maxInputBytes <= 0 || totalLen <= maxInputBytes {
+		var b strings.Builder
+		b.Grow(totalLen)
+		b.WriteString(header)
+		for _, blk := range blocks {
+			b.WriteString(blk)
+		}
+		return provider.NewTextMessage(provider.RoleUser, strings.TrimSpace(b.String()))
+	}
+
+	// Cap transcript to maxInputBytes while preserving [Previous Summary] and newest delta.
+	if header != "" && len(header) > maxInputBytes/2 {
+		budget := maxInputBytes / 2
+		header = truncatePrefixUTF8(header, budget)
+		if !strings.HasSuffix(header, "\n\n") {
+			header += "\n\n"
+		}
+	}
+
+	remaining := maxInputBytes - len(header) - len(transcriptTruncatedMarker)
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	var kept []string
+	for i := len(blocks) - 1; i >= 0 && remaining > 0; i-- {
+		blk := blocks[i]
+		if len(blk) <= remaining {
+			kept = append(kept, blk)
+			remaining -= len(blk)
+			continue
+		}
+		if len(kept) == 0 {
+			// Even the newest block exceeds remaining budget; keep its UTF-8-safe tail.
+			tail := truncateSuffixUTF8(blk, remaining)
+			if tail != "" {
+				kept = append(kept, tail)
+			}
+		}
+		break
+	}
+
+	var b strings.Builder
+	b.Grow(maxInputBytes)
+	b.WriteString(header)
+	b.WriteString(transcriptTruncatedMarker)
+	for i := len(kept) - 1; i >= 0; i-- {
+		b.WriteString(kept[i])
+	}
 	return provider.NewTextMessage(provider.RoleUser, strings.TrimSpace(b.String()))
+}
+
+func truncatePrefixUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+func truncateSuffixUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }

@@ -69,6 +69,7 @@ func ExportJSONL(ctx context.Context, s Store, sessionID string, w io.Writer) er
 			Response:      ev.Response,
 			ToolCall:      ev.ToolCall,
 			ToolResult:    ev.ToolResult,
+			Compaction:    ev.Compaction,
 			StopReason:    ev.StopReason,
 			Error:         ev.Error,
 		}
@@ -260,6 +261,7 @@ func buildImportedSession(sessionID string, records []trace.Record) ImportedSess
 			Response:   rec.Response,
 			ToolCall:   rec.ToolCall,
 			ToolResult: rec.ToolResult,
+			Compaction: rec.Compaction,
 			StopReason: rec.StopReason,
 			Error:      rec.Error,
 		})

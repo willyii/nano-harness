@@ -39,7 +39,7 @@ flowchart LR
 - **Agent Loop (`internal/loop`)** *(Implemented — RFC-0003)*: Stateless, concurrency-safe multi-turn `Runner` with deterministic stop conditions and structured lifecycle events.
 - **Tool Runtime (`internal/tool`)** *(Implemented — RFC-0004)*: `Tool` registry and workspace-confined local tools (`read_file`, `list_dir`, `bash`) wired into the CLI.
 - **Observability (`internal/trace`)** *(Implemented — RFC-0005)*: Zero-dependency, append-friendly JSONL trajectory tracing (`--trace`) capturing full requests, responses, and tool calls.
-- **Conversation Sessions, SQLite Store & Compaction (`internal/store`, `internal/store/sqlite`, `internal/compact`, CLI)** *(Implemented — RFC-0006, RFC-0011, RFC-0012, RFC-0013, RFC-0014)*: Durable multi-turn sessions (`--session <id>`) stored in a zero-CGO SQLite database (`~/.nano-harness/sessions.db`, configurable via `NANO_HARNESS_DB` or `--db`), with seamless `--max-steps` continuation, optional `--trace` teeing, `sessions` management subcommands (`list`, `show`, `compact`, `delete`, `export`, `import`), non-destructive Tier 1 tool-output pruning and Tier 2 LLM-driven structured summarization (`--strategy auto|prune|summarize`), and backwards-compatible `.jsonl` file sessions (`--session path/to/file.jsonl`).
+- **Conversation Sessions, SQLite Store & Compaction (`internal/store`, `internal/store/sqlite`, `internal/compact`, CLI)** *(Implemented — RFC-0006, RFC-0011, RFC-0012, RFC-0013, RFC-0014, RFC-0015)*: Durable multi-turn sessions (`--session <id>`) stored in a zero-CGO SQLite database (`~/.nano-harness/sessions.db`, configurable via `NANO_HARNESS_DB` or `--db`), with seamless `--max-steps` continuation, optional `--trace` teeing, `sessions` management subcommands (`list`, `show`, `compact`, `delete`, `export`, `import`), non-destructive Tier 1 tool-output pruning and Tier 2 LLM-driven structured summarization (`--strategy auto|prune|summarize`), automatic pre-run and mid-loop context compaction (`--context-limit`, `--no-auto-compact`, `NANO_HARNESS_CONTEXT_LIMIT`, `NANO_HARNESS_COMPACT_THRESHOLD`), and backwards-compatible `.jsonl` file sessions (`--session path/to/file.jsonl`).
 - **Evaluation** *(Planned)*: Reproducible harnesses for replaying and evaluating agent trajectories.
 
 ## Development Workflow
@@ -95,6 +95,10 @@ go run ./cmd/nano-harness --db /tmp/sessions.db --session demo --trace traces/de
 # Resume seamlessly after hitting --max-steps (omit --prompt to continue from saved tool results)
 go run ./cmd/nano-harness --session maxsteps-demo --max-steps 2 --verbose --prompt "Inspect the repository and summarize its packages"
 go run ./cmd/nano-harness --session maxsteps-demo --verbose
+
+# Configure automatic pre-run and mid-loop context compaction (or disable it)
+go run ./cmd/nano-harness --session demo --context-limit 64000 --verbose --prompt "Inspect all Go files and summarize"
+go run ./cmd/nano-harness --session demo --no-auto-compact --prompt "Continue without automatic compaction"
 
 # Legacy RFC-0006 JSONL file session mode (triggered when --session ends with .jsonl or contains a path separator)
 go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "Remember the code word: MANGO."

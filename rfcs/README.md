@@ -33,11 +33,12 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | [0005](./0005-trajectory-tracing-and-observability.md) | Trajectory Tracing & Prompt Observability | Implemented | 0004 | 2026-12-24 | 2026-12-24 |
 | [0006](./0006-conversation-sessions-and-resume.md) | Conversation Sessions & Resume | Implemented | 0005 | 2026-12-24 | 2026-12-25 |
 | [0007](./0007-session-storage-and-database.md) | Session Storage Abstraction & Database Backend (Split → 0011, 0012) | Implemented | 0006 | 2026-12-25 | 2026-12-25 |
-| [0008](./0008-context-compaction-and-summarization.md) | Context Compaction & Summarization (Split → 0013, 0014, 0015) | Draft | 0011, 0012 | 2026-12-25 | 2026-12-25 |
+| [0008](./0008-context-compaction-and-summarization.md) | Context Compaction & Summarization (Split → 0013, 0014, 0015) | Implemented | 0011, 0012 | 2026-12-25 | 2026-12-25 |
 | [0009](./0009-branching-and-time-travel-editing.md) | Conversation Branching & Time-Travel Editing | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
 | [0010](./0010-agent-service-and-conversation-api.md) | Agent Service & Conversation Management API | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
 | [0011](./0011-session-store-and-sqlite-backend.md) | Session Store Interface & SQLite Backend | Implemented | 0006 | 2026-12-25 | 2026-12-25 |
 | [0012](./0012-session-cli-management-and-jsonl-interop.md) | Session CLI Management & JSONL Interop | Implemented | 0011 | 2026-12-25 | 2026-12-25 |
 | [0013](./0013-compaction-storage-and-tool-output-pruning.md) | Compaction Storage Foundation & Deterministic Tool-Output Pruning | Implemented | 0011, 0012 | 2026-12-25 | 2026-12-25 |
 | [0014](./0014-llm-structured-summarization-compaction.md) | LLM-Driven Structured Summarization Compaction | Implemented | 0013 | 2026-12-25 | 2026-12-25 |
-| [0015](./0015-automatic-and-mid-loop-compaction.md) | Automatic & Mid-Loop Context Compaction | Draft | 0014 | 2026-12-25 | 2026-12-25 |
+| [0015](./0015-automatic-and-mid-loop-compaction.md) | Automatic & Mid-Loop Context Compaction | Implemented | 0014 | 2026-12-25 | 2026-12-25 |
+| [0016](./0016-long-horizon-context-engineering.md) | Long-Horizon Context Engineering & Anti-Degradation | Draft (TODO) | 0015 | 2026-12-25 | 2026-12-25 |

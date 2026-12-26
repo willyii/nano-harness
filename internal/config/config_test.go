@@ -415,3 +415,73 @@ func TestLoadDBPath(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadCompactionConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		unsetEnv(t, "NANO_HARNESS_CONTEXT_LIMIT")
+		unsetEnv(t, "NANO_HARNESS_COMPACT_THRESHOLD")
+
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.ContextLimit != DefaultContextLimit {
+			t.Errorf("ContextLimit = %d, want %d", cfg.ContextLimit, DefaultContextLimit)
+		}
+		if cfg.CompactThreshold != DefaultCompactThreshold {
+			t.Errorf("CompactThreshold = %g, want %g", cfg.CompactThreshold, DefaultCompactThreshold)
+		}
+	})
+
+	t.Run("valid overrides from OS env and dotenv", func(t *testing.T) {
+		unsetEnv(t, "NANO_HARNESS_CONTEXT_LIMIT")
+		unsetEnv(t, "NANO_HARNESS_COMPACT_THRESHOLD")
+
+		envPath := writeTempEnvFile(t, ".env", "NANO_HARNESS_CONTEXT_LIMIT=64000\nNANO_HARNESS_COMPACT_THRESHOLD=0.8\n")
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.ContextLimit != 64000 {
+			t.Errorf("ContextLimit = %d, want 64000", cfg.ContextLimit)
+		}
+		if cfg.CompactThreshold != 0.8 {
+			t.Errorf("CompactThreshold = %g, want 0.8", cfg.CompactThreshold)
+		}
+
+		t.Setenv("NANO_HARNESS_CONTEXT_LIMIT", "32000")
+		t.Setenv("NANO_HARNESS_COMPACT_THRESHOLD", "0.99")
+		cfg, err = Load(envPath)
+		if err != nil {
+			t.Fatalf("Load with OS env: %v", err)
+		}
+		if cfg.ContextLimit != 32000 {
+			t.Errorf("ContextLimit = %d, want 32000", cfg.ContextLimit)
+		}
+		if cfg.CompactThreshold != 0.99 {
+			t.Errorf("CompactThreshold = %g, want 0.99", cfg.CompactThreshold)
+		}
+	})
+
+	t.Run("invalid context limit", func(t *testing.T) {
+		for _, bad := range []string{"0", "-100", "abc"} {
+			t.Setenv("NANO_HARNESS_CONTEXT_LIMIT", bad)
+			unsetEnv(t, "NANO_HARNESS_COMPACT_THRESHOLD")
+			_, err := Load("")
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("limit=%q: err = %v, want ErrInvalidConfig", bad, err)
+			}
+		}
+	})
+
+	t.Run("invalid compact threshold", func(t *testing.T) {
+		for _, bad := range []string{"0.1", "0", "-0.5", "1.0", "1.5", "NaN", "Inf", "abc"} {
+			unsetEnv(t, "NANO_HARNESS_CONTEXT_LIMIT")
+			t.Setenv("NANO_HARNESS_COMPACT_THRESHOLD", bad)
+			_, err := Load("")
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("threshold=%q: err = %v, want ErrInvalidConfig", bad, err)
+			}
+		}
+	})
+}
