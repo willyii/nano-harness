@@ -437,4 +437,183 @@ func TestBashTool(t *testing.T) {
 			t.Fatalf("expected error for missing command, got %+v", res.Content)
 		}
 	})
+
+	t.Run("timeout clamping and argument validation", func(t *testing.T) {
+		// Low and high timeouts are clamped without error.
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{name: "below min", val: 0},
+			{name: "negative", val: -5},
+			{name: "above max", val: 120},
+		} {
+			res := reg.Execute(ctx, provider.ToolCall{
+				ID:   "b-clamp",
+				Name: "bash",
+				Args: map[string]any{
+					"command":         "printf ok",
+					"timeout_seconds": tc.val,
+				},
+			})
+			if res.IsError || res.Content["stdout"] != "ok" {
+				t.Fatalf("%s: unexpected result %+v", tc.name, res)
+			}
+		}
+
+		// Invalid timeout_seconds type.
+		res := reg.Execute(ctx, provider.ToolCall{
+			ID:   "b-bad-timeout",
+			Name: "bash",
+			Args: map[string]any{
+				"command":         "printf ok",
+				"timeout_seconds": "ten",
+			},
+		})
+		if !res.IsError {
+			t.Fatalf("expected error for non-int timeout_seconds, got %+v", res.Content)
+		}
+
+		// Canceled context before execution.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		res = reg.Execute(canceledCtx, provider.ToolCall{
+			ID:   "b-cancel",
+			Name: "bash",
+			Args: map[string]any{"command": "printf ok"},
+		})
+		if !res.IsError {
+			t.Fatalf("expected error for canceled context, got %+v", res.Content)
+		}
+	})
+}
+
+func TestLocalToolEdgeCasesAndValidation(t *testing.T) {
+	badDir := filepath.Join(t.TempDir(), "missing")
+	if _, err := NewReadFileTool(badDir); err == nil {
+		t.Fatal("NewReadFileTool(missing) expected error")
+	}
+	if _, err := NewListDirTool(badDir); err == nil {
+		t.Fatal("NewListDirTool(missing) expected error")
+	}
+	if _, err := NewBashTool(badDir); err == nil {
+		t.Fatal("NewBashTool(missing) expected error")
+	}
+
+	workDir := t.TempDir()
+	multiline := "line1\nline2\nline3\n"
+	if err := os.WriteFile(filepath.Join(workDir, "multi.txt"), []byte(multiline), 0o600); err != nil {
+		t.Fatalf("write multi.txt: %v", err)
+	}
+	// Create a FIFO (named pipe) to exercise classifyDirEntry "other" branch.
+	fifoPath := filepath.Join(workDir, "z_pipe")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	reg, err := DefaultLocalTools(workDir)
+	if err != nil {
+		t.Fatalf("DefaultLocalTools: %v", err)
+	}
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	t.Run("read_file validation and offset past EOF", func(t *testing.T) {
+		// Canceled context.
+		if res := reg.Execute(canceledCtx, provider.ToolCall{
+			ID: "rf-cancel", Name: "read_file", Args: map[string]any{"path": "multi.txt"},
+		}); !res.IsError {
+			t.Fatalf("expected error on canceled ctx, got %+v", res.Content)
+		}
+
+		// Invalid args.
+		for _, args := range []map[string]any{
+			{},
+			{"path": "multi.txt", "offset": "bad"},
+			{"path": "multi.txt", "offset": 0},
+			{"path": "multi.txt", "limit": "bad"},
+			{"path": "multi.txt", "limit": 0},
+		} {
+			if res := reg.Execute(ctx, provider.ToolCall{
+				ID: "rf-invalid", Name: "read_file", Args: args,
+			}); !res.IsError {
+				t.Fatalf("args %+v: expected error, got %+v", args, res.Content)
+			}
+		}
+
+		// Offset past EOF returns empty content with total_lines intact.
+		res := reg.Execute(ctx, provider.ToolCall{
+			ID:   "rf-eof",
+			Name: "read_file",
+			Args: map[string]any{"path": "multi.txt", "offset": 10},
+		})
+		if res.IsError {
+			t.Fatalf("offset past EOF unexpected error: %+v", res.Content)
+		}
+		if res.Content["content"] != "" || res.Content["start_line"] != 0 || res.Content["end_line"] != 0 || res.Content["total_lines"] != 3 || res.Content["truncated"] != false {
+			t.Fatalf("offset past EOF result = %+v", res.Content)
+		}
+	})
+
+	t.Run("list_dir validation whitespace path and other entry type", func(t *testing.T) {
+		if res := reg.Execute(canceledCtx, provider.ToolCall{
+			ID: "ld-cancel", Name: "list_dir", Args: map[string]any{},
+		}); !res.IsError {
+			t.Fatalf("expected error on canceled ctx, got %+v", res.Content)
+		}
+
+		if res := reg.Execute(ctx, provider.ToolCall{
+			ID: "ld-bad-path", Name: "list_dir", Args: map[string]any{"path": 123},
+		}); !res.IsError {
+			t.Fatalf("expected error for non-string path, got %+v", res.Content)
+		}
+
+		// Whitespace path defaults to ".".
+		res := reg.Execute(ctx, provider.ToolCall{
+			ID: "ld-ws", Name: "list_dir", Args: map[string]any{"path": "   "},
+		})
+		if res.IsError {
+			t.Fatalf("whitespace path unexpected error: %+v", res.Content)
+		}
+		if res.Content["path"] != "." {
+			t.Errorf("path = %v, want .", res.Content["path"])
+		}
+		entries := res.Content["entries"].([]any)
+		var foundOther bool
+		for _, raw := range entries {
+			m := raw.(map[string]any)
+			if m["name"] == "z_pipe" && m["type"] == "other" {
+				foundOther = true
+			}
+		}
+		if !foundOther {
+			t.Errorf("expected z_pipe with type=other in entries: %+v", entries)
+		}
+	})
+
+	t.Run("limitedBuffer partial write and UTF-8 truncation", func(t *testing.T) {
+		lb := &limitedBuffer{limit: 5}
+		// Write 2 bytes (fits), then write 6 bytes (splits '世' at byte 5), then write more (already full).
+		n, err := lb.Write([]byte("ab"))
+		if err != nil || n != 2 {
+			t.Fatalf("Write 1 = (%d, %v), want (2, nil)", n, err)
+		}
+		// "世界" is 6 bytes; 3 bytes remain -> "世" fits completely in remaining 3 bytes.
+		// Instead write "a世" (4 bytes): "a" (byte 3) + first 2 bytes of '世' (bytes 4-5) -> incomplete UTF-8 trimmed!
+		n, err = lb.Write([]byte("a世"))
+		if err != nil || n != len("a世") {
+			t.Fatalf("Write 2 = (%d, %v)", n, err)
+		}
+		n, err = lb.Write([]byte("ignored"))
+		if err != nil || n != len("ignored") {
+			t.Fatalf("Write 3 = (%d, %v)", n, err)
+		}
+		if !lb.truncated {
+			t.Fatal("expected truncated=true")
+		}
+		if got := lb.String(); got != "aba" {
+			t.Errorf("limitedBuffer.String() = %q, want %q", got, "aba")
+		}
+	})
 }

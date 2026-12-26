@@ -312,3 +312,161 @@ func TestToolPruneMetadataCodec(t *testing.T) {
 		t.Error("expected error for EncodeToolPruneMetadata(0)")
 	}
 }
+
+func TestBoundaryEdgeCases(t *testing.T) {
+	toolCallMsg := provider.Message{
+		Role: provider.RoleAssistant,
+		Parts: []provider.Part{
+			{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{ID: "c1", Name: "bash"}},
+		},
+	}
+	toolResultMsg := provider.NewToolResultMessage(provider.ToolResult{
+		CallID:  "c1",
+		Name:    "bash",
+		Content: map[string]any{"out": "ok"},
+	})
+
+	t.Run("FindCutIndex empty and negative keepTurns", func(t *testing.T) {
+		if idx, ok := FindCutIndex(nil, 2); ok || idx != -1 {
+			t.Fatalf("empty FindCutIndex = (%d, %v), want (-1, false)", idx, ok)
+		}
+
+		// 5 turns with negative keepTurns uses DefaultKeepTurns (4) -> cuts after turn 1 (idx 1).
+		var msgs []provider.Message
+		for i := 0; i < 5; i++ {
+			msgs = append(msgs,
+				provider.NewTextMessage(provider.RoleUser, "u"),
+				provider.NewTextMessage(provider.RoleAssistant, "a"),
+			)
+		}
+		if idx, ok := FindCutIndex(msgs, -1); !ok || idx != 1 {
+			t.Fatalf("FindCutIndex(-1) = (%d, %v), want (1, true)", idx, ok)
+		}
+	})
+
+	t.Run("FindIntraTurnCutBoundary and FindIntraTurnCutIndex edge cases", func(t *testing.T) {
+		if id, ok := FindIntraTurnCutBoundary(nil, 2); ok || id != 0 {
+			t.Fatalf("empty FindIntraTurnCutBoundary = (%d, %v), want (0, false)", id, ok)
+		}
+		if idx, ok := FindIntraTurnCutIndex(nil, 2); ok || idx != -1 {
+			t.Fatalf("empty FindIntraTurnCutIndex = (%d, %v), want (-1, false)", idx, ok)
+		}
+
+		// Too few assistant steps for keepRecentSteps=2 -> returns false.
+		short := []store.StoredMessage{
+			{ID: 1, Message: provider.NewTextMessage(provider.RoleUser, "u")},
+			{ID: 2, Message: provider.NewTextMessage(provider.RoleAssistant, "a1")},
+		}
+		if id, ok := FindIntraTurnCutBoundary(short, 2); ok || id != 0 {
+			t.Fatalf("short FindIntraTurnCutBoundary(2) = (%d, %v), want (0, false)", id, ok)
+		}
+
+		// Negative keepRecentSteps defaults to DefaultKeepRecentSteps (2).
+		msgs := []provider.Message{
+			provider.NewTextMessage(provider.RoleUser, "u"),
+			provider.NewTextMessage(provider.RoleAssistant, "a1"),
+			provider.NewTextMessage(provider.RoleAssistant, "a2"),
+			provider.NewTextMessage(provider.RoleAssistant, "a3"),
+		}
+		if idx, ok := FindIntraTurnCutIndex(msgs, -5); !ok || idx != 1 {
+			t.Fatalf("FindIntraTurnCutIndex(-5) = (%d, %v), want (1, true)", idx, ok)
+		}
+
+		// keepRecentSteps=0 cuts at last message, walking back if it ends on a ToolCall.
+		msgsWithTrailingCall := []provider.Message{
+			provider.NewTextMessage(provider.RoleUser, "u"),
+			toolCallMsg,
+		}
+		if idx, ok := FindIntraTurnCutIndex(msgsWithTrailingCall, 0); !ok || idx != 0 {
+			t.Fatalf("FindIntraTurnCutIndex(0) with trailing tool_call = (%d, %v), want (0, true)", idx, ok)
+		}
+	})
+
+	t.Run("walkBackToSafeCut avoids RoleTool at tail start and handles uncompactable prefix", func(t *testing.T) {
+		// Initial cutIdx=1 has tailStart=2 (RoleTool), so walkBackToSafeCut walks back past idx=1 (ToolCall) to idx=0.
+		msgs := []provider.Message{
+			provider.NewTextMessage(provider.RoleUser, "u"),
+			toolCallMsg,
+			toolResultMsg,
+		}
+		if idx, ok := walkBackToSafeCut(msgs, 1); !ok || idx != 0 {
+			t.Fatalf("walkBackToSafeCut(cutIdx=1) = (%d, %v), want (0, true)", idx, ok)
+		}
+
+		// When only [ToolCall, ToolResult] exist and cutIdx=0, walking back reaches -1 -> false.
+		onlyPair := []provider.Message{toolCallMsg, toolResultMsg}
+		if idx, ok := walkBackToSafeCut(onlyPair, 0); ok || idx != -1 {
+			t.Fatalf("walkBackToSafeCut on uncompactable pair = (%d, %v), want (-1, false)", idx, ok)
+		}
+	})
+}
+
+func TestPruneAndEstimateEdgeCases(t *testing.T) {
+	t.Run("PruneToolOutputs defaults and short conversation no-op", func(t *testing.T) {
+		short := []store.StoredMessage{
+			{ID: 1, Message: provider.NewTextMessage(provider.RoleUser, "u1")},
+			{ID: 2, Message: provider.NewTextMessage(provider.RoleAssistant, "a1")},
+		}
+		res, err := PruneToolOutputs(short, PruneOptions{KeepTurns: -1, MaxToolBytes: 0})
+		if err != nil {
+			t.Fatalf("PruneToolOutputs: %v", err)
+		}
+		if res.ThroughMessageID != 0 || res.PrunedCount != 0 {
+			t.Errorf("expected no-op on short session, got %+v", res)
+		}
+		if res.MaxToolBytes != DefaultMaxToolBytes {
+			t.Errorf("MaxToolBytes = %d, want %d", res.MaxToolBytes, DefaultMaxToolBytes)
+		}
+		if len(res.Messages) != len(short) {
+			t.Errorf("len(Messages) = %d, want %d", len(res.Messages), len(short))
+		}
+	})
+
+	t.Run("ApplyToolPrune and PruneMessage handle default maxToolBytes and missing ID", func(t *testing.T) {
+		large := strings.Repeat("A", DefaultMaxToolBytes+100)
+		msg := provider.NewToolResultMessage(provider.ToolResult{
+			CallID:  "c1",
+			Name:    "read_file",
+			Content: map[string]any{"content": large},
+		})
+		pruned, count := PruneMessage(msg, 0)
+		if count != 1 || pruned.Parts[0].ToolResult.Content["pruned"] != true {
+			t.Fatalf("PruneMessage(maxToolBytes=0) = (count=%d, content=%+v), want pruned", count, pruned.Parts[0].ToolResult.Content)
+		}
+
+		stored := []store.StoredMessage{{ID: 10, Message: msg}}
+		out, n := ApplyToolPrune(stored, 999, 0)
+		if n != 0 || len(out) != 1 || out[0].Parts[0].ToolResult.Content["content"] != large {
+			t.Fatalf("ApplyToolPrune with missing ID should clone verbatim, got n=%d", n)
+		}
+	})
+
+	t.Run("cloneMap and EstimateMessageTokens handle unmarshalable values", func(t *testing.T) {
+		if got := cloneMap(nil); got != nil {
+			t.Errorf("cloneMap(nil) = %v, want nil", got)
+		}
+		ch := make(chan int)
+		src := map[string]any{"bad": ch, "ok": "v"}
+		cp := cloneMap(src)
+		if cp["ok"] != "v" || cp["bad"] != ch {
+			t.Errorf("cloneMap fallback copy failed: %+v", cp)
+		}
+
+		unmarshalable := provider.Message{
+			Role: provider.RoleAssistant,
+			Parts: []provider.Part{
+				{
+					Kind: provider.PartToolCall,
+					ToolCall: &provider.ToolCall{
+						ID:   "c1",
+						Name: "weird",
+						Args: map[string]any{"ch": ch},
+					},
+				},
+			},
+		}
+		if tokens := EstimateMessageTokens(unmarshalable); tokens != 1 {
+			t.Errorf("EstimateMessageTokens(unmarshalable) = %d, want 1", tokens)
+		}
+	})
+}

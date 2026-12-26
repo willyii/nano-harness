@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -381,5 +382,65 @@ func TestCLINoAutoCompactFlagAndPreRunTrigger(t *testing.T) {
 	}
 	if len(lastReqMsgs) == 0 || !strings.Contains(lastReqMsgs[0].Text(), "Pre-run summary.") {
 		t.Errorf("expected pre-run compacted summary at index 0, got: %+v", lastReqMsgs[0])
+	}
+}
+
+func TestCLIAutoCompactVerboseWarningOnSummarizerFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "warn.db")
+	const sessID = "warn-session"
+
+	s, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := s.CreateSession(ctx, store.Session{ID: sessID, Model: "mock-model"}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		userMsg := provider.NewTextMessage(provider.RoleUser, strings.Repeat("HISTORY_USER_TEXT ", 120))
+		rw, err := s.BeginRun(ctx, sessID, store.Run{Model: "mock-model"}, []provider.Message{userMsg})
+		if err != nil {
+			t.Fatalf("BeginRun %d: %v", i, err)
+		}
+		reply := provider.NewTextMessage(provider.RoleAssistant, strings.Repeat("HISTORY_ASST_TEXT ", 120))
+		rw.Record(loop.Event{Type: loop.EventModelResponse, Step: 1, Response: &provider.Response{Message: reply, StopReason: provider.StopReasonEndTurn, Model: "mock-model"}})
+		if err := rw.Finish(ctx, loop.Result{FinalMessage: reply, Steps: 1, StopReason: loop.StopReasonCompleted}, nil); err != nil {
+			t.Fatalf("Finish %d: %v", i, err)
+		}
+	}
+	_ = s.Close()
+
+	factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				if strings.Contains(req.SystemPrompt, "conversation compactor") {
+					return provider.Response{}, errors.New("temporary summarizer failure")
+				}
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "still succeeded"),
+					StopReason: provider.StopReasonEndTurn,
+					Model:      "mock-model",
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory([]string{
+		"--db", dbPath,
+		"--session", sessID,
+		"--context-limit", "500",
+		"--verbose",
+		"--prompt", "continue despite summarizer failure",
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "still succeeded") {
+		t.Errorf("stdout = %q, want 'still succeeded'", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "warning:") {
+		t.Errorf("expected verbose auto-compact warning on stderr, got:\n%s", stderr.String())
 	}
 }

@@ -437,3 +437,197 @@ func TestSessionsImportMalformedJSONLReportsLineNumber(t *testing.T) {
 		t.Errorf("stderr should mention line 2, got: %q", stderr.String())
 	}
 }
+
+func TestSessionsHelpAndFlagValidation(t *testing.T) {
+	helpCases := [][]string{
+		{"sessions", "help"},
+		{"sessions", "--help"},
+		{"sessions", "-h"},
+		{"sessions", "list", "--help"},
+		{"sessions", "show", "--help"},
+		{"sessions", "compact", "--help"},
+		{"sessions", "delete", "--help"},
+		{"sessions", "export", "--help"},
+		{"sessions", "import", "--help"},
+	}
+	for _, args := range helpCases {
+		var stdout, stderr bytes.Buffer
+		if got := run(args, &stdout, &stderr); got != 0 {
+			t.Errorf("run(%v) exit = %d, want 0; stderr=%q", args, got, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Usage:") {
+			t.Errorf("run(%v) stderr missing Usage:, got %q", args, stderr.String())
+		}
+	}
+
+	usageErrCases := [][]string{
+		{"sessions", "list", "--unknown-flag"},
+		{"sessions", "show", "--unknown-flag"},
+		{"sessions", "compact", "--unknown-flag"},
+		{"sessions", "delete", "--unknown-flag"},
+		{"sessions", "export", "--unknown-flag"},
+		{"sessions", "import", "--unknown-flag"},
+		{"sessions", "show", "   "},
+		{"sessions", "compact", "   "},
+		{"sessions", "delete", "   "},
+		{"sessions", "export", "   "},
+		{"sessions", "import", "   "},
+		{"sessions", "import", "--id", "bad\nid", "foo.jsonl"},
+		{"sessions", "import", ".jsonl"},
+	}
+	for _, args := range usageErrCases {
+		var stdout, stderr bytes.Buffer
+		if got := run(args, &stdout, &stderr); got != 2 {
+			t.Errorf("run(%v) exit = %d, want 2; stderr=%q", args, got, stderr.String())
+		}
+	}
+}
+
+func TestSessionsEnvDBResolutionAndErrorHandling(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "env-sessions.db")
+	jsonlIn := filepath.Join(tmp, "sample.jsonl")
+	writeSampleMultiRunJSONL(t, jsonlIn)
+
+	// Use NANO_HARNESS_DB without passing --db to exercise resolveSessionsDBPath.
+	t.Setenv("NANO_HARNESS_DB", dbPath)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sessions", "import", "--id", "env-demo", jsonlIn}, &stdout, &stderr); code != 0 {
+		t.Fatalf("import via NANO_HARNESS_DB exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+
+	// Add a title so sessions show prints the Title: line too.
+	s, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	if _, err := s.CreateSession(context.Background(), store.Session{
+		ID:      "titled-sess",
+		Title:   "Release Checklist",
+		WorkDir: "/repo/app",
+		Model:   "gemini-test",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	_ = s.Close()
+
+	// sessions show via NANO_HARNESS_DB prints Title.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "show", "titled-sess"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("show via NANO_HARNESS_DB exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Title:     Release Checklist") {
+		t.Errorf("sessions show missing Title line:\n%s", stdout.String())
+	}
+
+	// sessions list on existing DB with non-matching --workdir -> "No sessions found."
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "list", "--workdir", "/does-not-match"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("list empty filter exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "No sessions found.") {
+		t.Errorf("expected 'No sessions found.', got %q", stdout.String())
+	}
+
+	// sessions show on existing DB for non-existent session -> exit 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "show", "no-such-session"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("show missing session exit = %d, want 1", code)
+	}
+
+	// sessions export on existing DB for non-existent session with --out -> exit 1 AND does not create --out file.
+	missingOut := filepath.Join(tmp, "should-not-exist.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "export", "--out", missingOut, "no-such-session"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("export missing session exit = %d, want 1", code)
+	}
+	if _, err := os.Stat(missingOut); !os.IsNotExist(err) {
+		t.Errorf("expected --out file %s not to be created when session is missing", missingOut)
+	}
+
+	// sessions export --out into nested directory creates parent dirs.
+	nestedOut := filepath.Join(tmp, "nested", "dir", "out.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "export", "--out", nestedOut, "env-demo"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("export nested --out exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(nestedOut); err != nil {
+		t.Errorf("expected nested export file to exist: %v", err)
+	}
+
+	// sessions export --out pointing to an existing directory -> exit 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "export", "--out", tmp, "env-demo"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("export to directory exit = %d, want 1", code)
+	}
+
+	// sessions import with missing JSONL file -> exit 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "import", filepath.Join(tmp, "missing.jsonl")}, &stdout, &stderr); code != 1 {
+		t.Fatalf("import missing file exit = %d, want 1", code)
+	}
+
+	// sqlite.Open error when --db is a directory -> exit 1 on list, show, delete, export, import.
+	for _, args := range [][]string{
+		{"sessions", "list", "--db", tmp},
+		{"sessions", "show", "--db", tmp, "env-demo"},
+		{"sessions", "compact", "--db", tmp, "env-demo"},
+		{"sessions", "delete", "--db", tmp, "env-demo"},
+		{"sessions", "export", "--db", tmp, "env-demo"},
+		{"sessions", "import", "--db", tmp, jsonlIn},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 1 {
+			t.Errorf("run(%v) with dir --db exit = %d, want 1", args, code)
+		}
+	}
+
+	// dbFileExists special cases: :memory: and non-ENOENT stat error (path through regular file).
+	if ok, err := dbFileExists(":memory:"); err != nil || !ok {
+		t.Errorf("dbFileExists(:memory:) = (%v, %v), want (true, nil)", ok, err)
+	}
+	badDBPath := filepath.Join(jsonlIn, "child.db")
+	if ok, err := dbFileExists(badDBPath); err == nil || ok {
+		t.Errorf("dbFileExists(%q) = (%v, %v), want (false, non-nil err)", badDBPath, ok, err)
+	}
+	for _, args := range [][]string{
+		{"sessions", "list", "--db", badDBPath},
+		{"sessions", "show", "--db", badDBPath, "env-demo"},
+		{"sessions", "compact", "--db", badDBPath, "env-demo"},
+		{"sessions", "delete", "--db", badDBPath, "env-demo"},
+		{"sessions", "export", "--db", badDBPath, "env-demo"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 1 {
+			t.Errorf("run(%v) with ENOTDIR --db exit = %d, want 1", args, code)
+		}
+	}
+
+	// Invalid config via env triggers resolveSessionsDBPath error -> exit 1 when --db is omitted.
+	t.Run("resolveSessionsDBPath config error exits 1", func(t *testing.T) {
+		t.Setenv("NANO_HARNESS_COMPACT_THRESHOLD", "not-a-float")
+		for _, args := range [][]string{
+			{"sessions", "list"},
+			{"sessions", "show", "env-demo"},
+			{"sessions", "compact", "env-demo"},
+			{"sessions", "delete", "env-demo"},
+			{"sessions", "export", "env-demo"},
+			{"sessions", "import", jsonlIn},
+		} {
+			var out, errBuf bytes.Buffer
+			if code := run(args, &out, &errBuf); code != 1 {
+				t.Errorf("run(%v) with bad config exit = %d, want 1; stderr=%q", args, code, errBuf.String())
+			}
+		}
+	})
+}

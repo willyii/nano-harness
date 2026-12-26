@@ -332,3 +332,157 @@ func TestSummarizeNoOpAndErrorCases(t *testing.T) {
 		t.Errorf("expected error for empty summary response")
 	}
 }
+
+func TestTruncateUTF8Helpers(t *testing.T) {
+	// Edge cases: <= 0, empty, shorter than max.
+	if got := truncatePrefixUTF8("hello", 0); got != "" {
+		t.Errorf("truncatePrefixUTF8(_, 0) = %q, want empty", got)
+	}
+	if got := truncatePrefixUTF8("", 10); got != "" {
+		t.Errorf("truncatePrefixUTF8('', 10) = %q, want empty", got)
+	}
+	if got := truncatePrefixUTF8("hello", 10); got != "hello" {
+		t.Errorf("truncatePrefixUTF8('hello', 10) = %q, want 'hello'", got)
+	}
+
+	if got := truncateSuffixUTF8("hello", 0); got != "" {
+		t.Errorf("truncateSuffixUTF8(_, 0) = %q, want empty", got)
+	}
+	if got := truncateSuffixUTF8("", 10); got != "" {
+		t.Errorf("truncateSuffixUTF8('', 10) = %q, want empty", got)
+	}
+	if got := truncateSuffixUTF8("hello", 10); got != "hello" {
+		t.Errorf("truncateSuffixUTF8('hello', 10) = %q, want 'hello'", got)
+	}
+
+	// Multi-byte UTF-8: each CJK char is 3 bytes, emoji is 4 bytes.
+	s := "A世界🚀Z" // bytes: 1 + 3 + 3 + 4 + 1 = 12
+	// Prefix cap of 5 lands inside '界' (bytes 4..6), must back up to "A世" (4 bytes).
+	if got := truncatePrefixUTF8(s, 5); got != "A世" {
+		t.Errorf("truncatePrefixUTF8(%q, 5) = %q, want %q", s, got, "A世")
+	}
+	// Prefix cap of 9 lands inside '🚀' (bytes 7..10), must back up to "A世界" (7 bytes).
+	if got := truncatePrefixUTF8(s, 9); got != "A世界" {
+		t.Errorf("truncatePrefixUTF8(%q, 9) = %q, want %q", s, got, "A世界")
+	}
+	// Suffix cap of 3 lands inside '🚀' (bytes 7..10), must advance to "Z" (1 byte).
+	if got := truncateSuffixUTF8(s, 3); got != "Z" {
+		t.Errorf("truncateSuffixUTF8(%q, 3) = %q, want %q", s, got, "Z")
+	}
+	// Suffix cap of 6 lands inside '界' (bytes 4..6), must advance to "🚀Z" (5 bytes).
+	if got := truncateSuffixUTF8(s, 6); got != "🚀Z" {
+		t.Errorf("truncateSuffixUTF8(%q, 6) = %q, want %q", s, got, "🚀Z")
+	}
+}
+
+func TestSummarizeTranscriptCapOversizedHeaderAndSingleBlock(t *testing.T) {
+	// Previous summary > maxInputBytes/2 triggers truncatePrefixUTF8.
+	// Single newest block > remaining budget triggers truncateSuffixUTF8.
+	// Also includes a RoleTool with IsError: true.
+	prevSummary := strings.Repeat("旧摘要内容-", 60)
+	msgs := []provider.Message{
+		provider.NewToolResultMessage(provider.ToolResult{
+			CallID:  "c1",
+			Name:    "bash",
+			IsError: true,
+			Content: map[string]any{"stderr": strings.Repeat("错误日志🚀", 80)},
+		}),
+	}
+
+	const maxBytes = 240
+	out := formatTranscriptMessage(prevSummary, msgs, maxBytes)
+	text := out.Text()
+	if !strings.Contains(text, "[Previous Summary]") {
+		t.Errorf("missing [Previous Summary] header: %q", text)
+	}
+	if !strings.Contains(text, "truncated") {
+		t.Errorf("missing truncation marker: %q", text)
+	}
+	if len(text) > maxBytes+2 { // +2 allows for "\n\n" suffix after header truncation
+		t.Errorf("transcript length %d exceeded cap %d", len(text), maxBytes)
+	}
+
+	// Verify (error) marker appears when not truncated.
+	untruncated := formatTranscriptMessage("", msgs, 10000).Text()
+	if !strings.Contains(untruncated, "[ToolResult] bash (error):") {
+		t.Errorf("expected error tool result marker, got %q", untruncated)
+	}
+}
+
+func TestPlanSummarizeAndSummarizeEdgeCases(t *testing.T) {
+	msgs := []store.StoredMessage{
+		{ID: 10, Message: provider.NewTextMessage(provider.RoleUser, "u1")},
+		{ID: 20, Message: provider.NewTextMessage(provider.RoleAssistant, "a1")},
+		{ID: 30, Message: provider.NewTextMessage(provider.RoleUser, "u2")},
+		{ID: 40, Message: provider.NewTextMessage(provider.RoleAssistant, "a2")},
+	}
+
+	t.Run("invalid prev tool_prune metadata returns error", func(t *testing.T) {
+		prev := &store.Compaction{
+			ID:               1,
+			ThroughMessageID: 20,
+			Strategy:         store.CompactionStrategyToolPrune,
+			MetadataJSON:     `not-valid-json`,
+		}
+		if _, err := PlanSummarize(msgs, prev, SummarizeOptions{KeepTurns: 1}); err == nil {
+			t.Fatal("expected error for invalid tool_prune metadata")
+		}
+		mock := &mockSummarizeProvider{}
+		if _, err := Summarize(context.Background(), mock, msgs, prev, SummarizeOptions{KeepTurns: 1}); err == nil {
+			t.Fatal("expected Summarize to propagate PlanSummarize error")
+		}
+	})
+
+	t.Run("explicit ThroughMessageID not found yields no-op plan", func(t *testing.T) {
+		plan, err := PlanSummarize(msgs, nil, SummarizeOptions{ThroughMessageID: 999, KeepTurns: -1})
+		if err != nil {
+			t.Fatalf("PlanSummarize: %v", err)
+		}
+		if plan.ThroughMessageID != 0 {
+			t.Errorf("ThroughMessageID = %d, want 0", plan.ThroughMessageID)
+		}
+	})
+
+	t.Run("prev llm_summary with missing ThroughMessageID falls back to ID > scan", func(t *testing.T) {
+		prev := &store.Compaction{
+			ID:               2,
+			ThroughMessageID: 15, // between ID 10 and ID 20, not an exact match in msgs
+			Strategy:         store.CompactionStrategyLLMSummary,
+			SummaryText:      "prior summary",
+		}
+		plan, err := PlanSummarize(msgs, prev, SummarizeOptions{ThroughMessageID: 30})
+		if err != nil {
+			t.Fatalf("PlanSummarize: %v", err)
+		}
+		if plan.ThroughMessageID != 30 || plan.MessageCount != 2 {
+			t.Fatalf("got ThroughMessageID=%d MessageCount=%d, want (30, 2)", plan.ThroughMessageID, plan.MessageCount)
+		}
+		if !strings.Contains(plan.TranscriptMessage.Text(), "a1") || strings.Contains(plan.TranscriptMessage.Text(), "u1") {
+			t.Errorf("unexpected delta transcript: %q", plan.TranscriptMessage.Text())
+		}
+	})
+
+	t.Run("unknown prev strategy estimates raw tokens and resp empty model falls back to opts.Model", func(t *testing.T) {
+		prev := &store.Compaction{
+			ID:               3,
+			ThroughMessageID: 20,
+			Strategy:         "custom_unknown",
+		}
+		mock := &mockSummarizeProvider{
+			resp: provider.Response{
+				Model:   "", // empty -> should fall back to opts.Model
+				Message: provider.NewTextMessage(provider.RoleAssistant, "summary"),
+			},
+		}
+		res, err := Summarize(context.Background(), mock, msgs, prev, SummarizeOptions{
+			Model:     "fallback-model",
+			KeepTurns: 1,
+		})
+		if err != nil {
+			t.Fatalf("Summarize: %v", err)
+		}
+		if res.Model != "fallback-model" {
+			t.Errorf("res.Model = %q, want fallback-model", res.Model)
+		}
+	})
+}

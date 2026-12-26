@@ -596,3 +596,124 @@ func TestSessionsCompactProviderErrorsWriteZeroDBRows(t *testing.T) {
 		t.Fatalf("expected 0 compactions after provider errors, got %d", len(comps))
 	}
 }
+
+func TestSessionsCompactTextOutputsJSONNoOpsAndErrorPaths(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "sessions.db")
+	seedCompactionSession(t, dbPath, "prune-text", 2, 3000)
+	seedTextSession(t, dbPath, "sum-text", 3)
+
+	// 1. Missing session in existing DB -> exit 1.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sessions", "compact", "--db", dbPath, "does-not-exist"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("compact missing session exit = %d, want 1", code)
+	}
+
+	// 2. --strategy prune --json no-op (keep-turns=4 on 2-turn session) -> JSON compacted=false.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "compact", "--db", dbPath, "--strategy", "prune", "--json", "prune-text"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("prune no-op --json exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var pruneNoOp compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &pruneNoOp); err != nil {
+		t.Fatalf("unmarshal pruneNoOp: %v", err)
+	}
+	if pruneNoOp.Compacted || pruneNoOp.Strategy != store.CompactionStrategyToolPrune {
+		t.Fatalf("unexpected pruneNoOp: %+v", pruneNoOp)
+	}
+
+	// 3. --strategy prune non-JSON real compact -> prints "Compacted session ... strategy=tool_prune".
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "compact", "--db", dbPath, "--strategy", "prune", "--keep-turns", "1", "prune-text"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("prune text compact exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Compacted session prune-text") || !strings.Contains(stdout.String(), "strategy=tool_prune") {
+		t.Errorf("unexpected prune text stdout: %q", stdout.String())
+	}
+
+	// 4. --strategy summarize --json no-op (keep-turns=5 on 3-turn session) -> JSON compacted=false.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "5", "--json", "sum-text"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("summarize no-op --json exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var sumNoOp compactResultJSON
+	if err := json.Unmarshal(stdout.Bytes(), &sumNoOp); err != nil {
+		t.Fatalf("unmarshal sumNoOp: %v", err)
+	}
+	if sumNoOp.Compacted || sumNoOp.Strategy != store.CompactionStrategyLLMSummary {
+		t.Fatalf("unexpected sumNoOp: %+v", sumNoOp)
+	}
+
+	// 5. --strategy summarize --dry-run text mode -> prints "Dry run: would compact session ... strategy=llm_summary".
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", "--dry-run", "sum-text"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("summarize dry-run text exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Dry run: would compact session sum-text") || !strings.Contains(stdout.String(), "strategy=llm_summary") {
+		t.Errorf("unexpected summarize dry-run text stdout: %q", stdout.String())
+	}
+
+	// 6. --strategy summarize with config.Load failure -> exit 1.
+	t.Run("summarize config error exits 1", func(t *testing.T) {
+		t.Setenv("NANO_HARNESS_COMPACT_THRESHOLD", "99")
+		var out, errBuf bytes.Buffer
+		if code := runWithFactory([]string{
+			"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", "sum-text",
+		}, &out, &errBuf, func(_ context.Context, _ config.Config) (provider.Provider, error) {
+			t.Fatal("factory should not be called when config fails")
+			return nil, nil
+		}); code != 1 {
+			t.Fatalf("exit = %d, want 1; stderr=%s", code, errBuf.String())
+		}
+	})
+
+	// 7. --strategy summarize with generic factory error -> exit 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", "sum-text",
+	}, &stdout, &stderr, func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return nil, errors.New("custom init failure")
+	}); code != 1 {
+		t.Fatalf("generic factory error exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "custom init failure") {
+		t.Errorf("stderr = %q, want custom init failure", stderr.String())
+	}
+
+	// 8. --strategy summarize non-JSON real compact with empty response model falls back to cfg.DefaultModel.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithFactory([]string{
+		"sessions", "compact", "--db", dbPath, "--strategy", "summarize", "--keep-turns", "1", "sum-text",
+	}, &stdout, &stderr, func(_ context.Context, _ config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(_ context.Context, _ provider.Request) (provider.Response, error) {
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "Summary text."),
+					StopReason: provider.StopReasonEndTurn,
+					Model:      "", // triggers fallback to cfg.DefaultModel
+				}, nil
+			},
+		}, nil
+	}); code != 0 {
+		t.Fatalf("summarize text compact exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Compacted session sum-text") || !strings.Contains(stdout.String(), "strategy=llm_summary") {
+		t.Errorf("unexpected summarize text stdout: %q", stdout.String())
+	}
+
+	// 9. countNewlyPrunedToolResults mismatched lengths return safely.
+	m1 := provider.NewTextMessage(provider.RoleUser, "hi")
+	if got := countNewlyPrunedToolResults([]provider.Message{m1}, nil); got != 0 {
+		t.Errorf("countNewlyPrunedToolResults(len mismatch) = %d, want 0", got)
+	}
+	m2 := provider.Message{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "a"}, {Kind: provider.PartText, Text: "b"}}}
+	if got := countNewlyPrunedToolResults([]provider.Message{m1}, []provider.Message{m2}); got != 0 {
+		t.Errorf("countNewlyPrunedToolResults(parts len mismatch) = %d, want 0", got)
+	}
+}

@@ -1347,3 +1347,190 @@ func TestRunSQLiteSessionValidationAndErrorCases(t *testing.T) {
 		}
 	})
 }
+
+func TestRunCLIFlagAndErrorEdgeCases(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+	unusedFactory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		t.Fatal("provider factory should not be called")
+		return nil, nil
+	}
+
+	t.Run("invalid --max-steps exits 2", func(t *testing.T) {
+		for _, val := range []string{"0", "-3"} {
+			var stdout, stderr bytes.Buffer
+			code := runWithFactory(
+				[]string{"--env-file", missingEnv, "--max-steps", val, "--prompt", "hi"},
+				&stdout,
+				&stderr,
+				unusedFactory,
+			)
+			if code != 2 {
+				t.Errorf("--max-steps %s: exit = %d, want 2 (stderr: %s)", val, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "--max-steps must be greater than 0") {
+				t.Errorf("--max-steps %s: stderr = %q", val, stderr.String())
+			}
+		}
+	})
+
+	t.Run("provider factory generic error exits 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--no-tools", "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+				return nil, errors.New("backend init failed")
+			},
+		)
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "backend init failed") {
+			t.Errorf("stderr = %q, want backend init failed", stderr.String())
+		}
+	})
+
+	t.Run("unopenable --trace path exits 1", func(t *testing.T) {
+		dirPath := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--no-tools", "--trace", dirPath, "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+				return fakeProvider{
+					generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+						t.Fatal("provider should not be called if trace fails to open")
+						return provider.Response{}, nil
+					},
+				}, nil
+			},
+		)
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1 (stderr: %s)", code, stderr.String())
+		}
+	})
+
+	t.Run("unopenable --db directory exits 1", func(t *testing.T) {
+		dirPath := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--no-tools", "--db", dirPath, "--session", "s1", "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			unusedFactory,
+		)
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1 (stderr: %s)", code, stderr.String())
+		}
+	})
+
+	t.Run("verbose logs tool error status and empty tool args", func(t *testing.T) {
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd: %v", err)
+		}
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatalf("Chdir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		step := 0
+		factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+			return fakeProvider{
+				generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+					step++
+					if step == 1 {
+						return provider.Response{
+							Message: provider.Message{
+								Role: provider.RoleAssistant,
+								Parts: []provider.Part{{
+									Kind:     provider.PartToolCall,
+									ToolCall: &provider.ToolCall{ID: "c1", Name: "read_file", Args: map[string]any{}},
+								}},
+							},
+							StopReason: provider.StopReasonToolCalls,
+						}, nil
+					}
+					return provider.Response{
+						Message:    provider.NewTextMessage(provider.RoleAssistant, "handled tool error"),
+						StopReason: provider.StopReasonEndTurn,
+					}, nil
+				},
+			}, nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--verbose", "--prompt", "read missing"},
+			&stdout,
+			&stderr,
+			factory,
+		)
+		if code != 0 {
+			t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "[step 1] tool_call read_file {}") {
+			t.Errorf("expected empty args {} in verbose stderr, got:\n%s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "[step 1] tool_result read_file (error)") {
+			t.Errorf("expected tool_result (error) in verbose stderr, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("sqlite max-steps hint without --db flag uses NANO_HARNESS_DB", func(t *testing.T) {
+		dbPath := filepath.Join(workDir, "env-max-steps.db")
+		t.Setenv("NANO_HARNESS_DB", dbPath)
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd: %v", err)
+		}
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatalf("Chdir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+			return fakeProvider{
+				generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+					return provider.Response{
+						Message: provider.Message{
+							Role: provider.RoleAssistant,
+							Parts: []provider.Part{{
+								Kind:     provider.PartToolCall,
+								ToolCall: &provider.ToolCall{ID: "c1", Name: "list_dir", Args: map[string]any{"path": "."}},
+							}},
+						},
+						StopReason: provider.StopReasonToolCalls,
+					}, nil
+				},
+			}, nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--session", "env-sess", "--max-steps", "1", "--prompt", "loop"},
+			&stdout,
+			&stderr,
+			factory,
+		)
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1 (stderr: %s)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), `resume with: nano-harness --session env-sess`) {
+			t.Errorf("expected resume hint without --db flag, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("formatToolArgs edge cases", func(t *testing.T) {
+		if got := formatToolArgs(nil); got != "{}" {
+			t.Errorf("formatToolArgs(nil) = %q, want {}", got)
+		}
+		if got := formatToolArgs(map[string]any{"bad": make(chan int)}); !strings.Contains(got, "bad:") {
+			t.Errorf("formatToolArgs(unmarshalable) = %q, want fallback map format", got)
+		}
+	})
+}
