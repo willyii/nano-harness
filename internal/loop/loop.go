@@ -28,7 +28,7 @@ type ToolExecutor interface {
 }
 
 // DefaultMaxSteps is the default turn limit applied when Options.MaxSteps <= 0.
-const DefaultMaxSteps = 10
+const DefaultMaxSteps = 15
 
 // StopReason describes why a Runner.Run invocation terminated.
 type StopReason string
@@ -46,7 +46,7 @@ const (
 type Options struct {
 	Model         string
 	SystemPrompt  string
-	MaxSteps      int  // defaults to DefaultMaxSteps (10) when <= 0
+	MaxSteps      int  // defaults to DefaultMaxSteps (15) when <= 0
 	ParallelTools bool // execute multiple tool calls in a single turn concurrently
 	Temperature   *float32
 	MaxTokens     int32

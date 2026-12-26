@@ -77,7 +77,7 @@ func TestRunHelp(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 	helpText := stderr.String()
-	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose", "-trace"} {
+	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose", "-trace", "-session"} {
 		if !strings.Contains(helpText, flagName) {
 			t.Errorf("help output missing %q:\n%s", flagName, helpText)
 		}
@@ -626,4 +626,282 @@ func TestRunPromptTraceWithVerboseShowThoughtsAndAppend(t *testing.T) {
 	if allRecords[10].Seq != 1 || allRecords[14].Seq != 5 {
 		t.Errorf("run 2 seq range = [%d..%d], want [1..5]", allRecords[10].Seq, allRecords[14].Seq)
 	}
+}
+
+func TestRunSessionCreateAndResumeWithFollowUpPrompt(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+	sessionPath := filepath.Join(workDir, "sessions", "conv.jsonl")
+
+	// Run 1: create new session.
+	var run1Messages []provider.Message
+	factory1 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				run1Messages = req.Messages
+				return provider.Response{
+					Message: provider.Message{
+						Role: provider.RoleAssistant,
+						Parts: []provider.Part{
+							{Kind: provider.PartThought, Text: "remembering MANGO", ThoughtSignature: []byte{0x01, 0x02}},
+							{Kind: provider.PartText, Text: "Understood, code word is MANGO."},
+						},
+					},
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout1, stderr1 bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--no-tools", "--session", sessionPath, "--prompt", "Remember the code word: MANGO."},
+		&stdout1,
+		&stderr1,
+		factory1,
+	)
+	if code != 0 {
+		t.Fatalf("run 1 exit code = %d, want 0 (stderr: %s)", code, stderr1.String())
+	}
+	if stdout1.String() != "Understood, code word is MANGO.\n" {
+		t.Errorf("run 1 stdout = %q, want %q", stdout1.String(), "Understood, code word is MANGO.\n")
+	}
+	if len(run1Messages) != 1 || run1Messages[0].Text() != "Remember the code word: MANGO." {
+		t.Fatalf("run 1 messages = %+v, want 1 initial user message", run1Messages)
+	}
+
+	// Run 2: resume with follow-up prompt.
+	var run2Messages []provider.Message
+	factory2 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				run2Messages = req.Messages
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "MANGO"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout2, stderr2 bytes.Buffer
+	code = runWithFactory(
+		[]string{"--env-file", missingEnv, "--no-tools", "--session", sessionPath, "--prompt", "What was the code word?"},
+		&stdout2,
+		&stderr2,
+		factory2,
+	)
+	if code != 0 {
+		t.Fatalf("run 2 exit code = %d, want 0 (stderr: %s)", code, stderr2.String())
+	}
+	if stdout2.String() != "MANGO\n" {
+		t.Errorf("run 2 stdout = %q, want %q", stdout2.String(), "MANGO\n")
+	}
+	if len(run2Messages) != 3 {
+		t.Fatalf("run 2 messages len = %d, want 3 (got %+v)", len(run2Messages), run2Messages)
+	}
+	if run2Messages[0].Role != provider.RoleUser || run2Messages[0].Text() != "Remember the code word: MANGO." {
+		t.Errorf("run 2 msg[0] = %+v", run2Messages[0])
+	}
+	if run2Messages[1].Role != provider.RoleAssistant || run2Messages[1].Text() != "Understood, code word is MANGO." {
+		t.Errorf("run 2 msg[1] = %+v", run2Messages[1])
+	}
+	if !bytes.Equal(run2Messages[1].Parts[0].ThoughtSignature, []byte{0x01, 0x02}) {
+		t.Errorf("run 2 msg[1] thought signature = %x, want 0102", run2Messages[1].Parts[0].ThoughtSignature)
+	}
+	if run2Messages[2].Role != provider.RoleUser || run2Messages[2].Text() != "What was the code word?" {
+		t.Errorf("run 2 msg[2] = %+v", run2Messages[2])
+	}
+}
+
+func TestRunSessionResumeAfterMaxStepsWithoutPrompt(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "item.txt"), []byte("payload\n"), 0o600); err != nil {
+		t.Fatalf("write item.txt: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	missingEnv := filepath.Join(workDir, "missing.env")
+	sessionPath := filepath.Join(workDir, "maxsteps.jsonl")
+
+	// Run 1: hits --max-steps 1 after executing read_file tool call.
+	factory1 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				return provider.Response{
+					Message: provider.Message{
+						Role: provider.RoleAssistant,
+						Parts: []provider.Part{
+							{
+								Kind: provider.PartToolCall,
+								ToolCall: &provider.ToolCall{
+									ID:   "call-1",
+									Name: "read_file",
+									Args: map[string]any{"path": "item.txt"},
+								},
+							},
+						},
+					},
+					StopReason: provider.StopReasonToolCalls,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout1, stderr1 bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--session", sessionPath, "--max-steps", "1", "--prompt", "Read item.txt"},
+		&stdout1,
+		&stderr1,
+		factory1,
+	)
+	if code != 1 {
+		t.Fatalf("run 1 exit code = %d, want 1", code)
+	}
+	wantHint := "hint: session saved to " + sessionPath + "; resume with: nano-harness --session " + sessionPath
+	if !strings.Contains(stderr1.String(), wantHint) {
+		t.Errorf("run 1 stderr = %q, want hint %q", stderr1.String(), wantHint)
+	}
+
+	// Run 2: resume without --prompt; provider receives RoleTool tail and completes.
+	var run2Messages []provider.Message
+	factory2 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				run2Messages = req.Messages
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "item.txt contains payload"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout2, stderr2 bytes.Buffer
+	code = runWithFactory(
+		[]string{"--env-file", missingEnv, "--session", sessionPath},
+		&stdout2,
+		&stderr2,
+		factory2,
+	)
+	if code != 0 {
+		t.Fatalf("run 2 exit code = %d, want 0 (stderr: %s)", code, stderr2.String())
+	}
+	if stdout2.String() != "item.txt contains payload\n" {
+		t.Errorf("run 2 stdout = %q, want %q", stdout2.String(), "item.txt contains payload\n")
+	}
+	if len(run2Messages) != 3 {
+		t.Fatalf("run 2 messages len = %d, want 3 (got %+v)", len(run2Messages), run2Messages)
+	}
+	if run2Messages[2].Role != provider.RoleTool {
+		t.Fatalf("run 2 last message role = %q, want %q", run2Messages[2].Role, provider.RoleTool)
+	}
+	if got, _ := run2Messages[2].Parts[0].ToolResult.Content["content"].(string); got != "payload" {
+		t.Errorf("run 2 tool result content = %q, want %q", got, "payload")
+	}
+}
+
+func TestRunSessionErrorCases(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+	unusedFactory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		t.Fatal("provider factory should not be called")
+		return nil, nil
+	}
+
+	t.Run("mutually exclusive with trace", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--session", "a.jsonl", "--trace", "b.jsonl", "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			unusedFactory,
+		)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "mutually exclusive") {
+			t.Errorf("stderr = %q, want mutual exclusion error", stderr.String())
+		}
+	})
+
+	t.Run("empty prompt on new session", func(t *testing.T) {
+		newSession := filepath.Join(workDir, "new.jsonl")
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--session", newSession},
+			&stdout,
+			&stderr,
+			unusedFactory,
+		)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "--prompt is required") {
+			t.Errorf("stderr = %q, want --prompt required error", stderr.String())
+		}
+	})
+
+	t.Run("empty prompt on completed assistant turn", func(t *testing.T) {
+		doneSession := filepath.Join(workDir, "done.jsonl")
+		w, err := trace.OpenFile(doneSession, "run-done")
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		w.Record(loop.Event{
+			Type:    loop.EventModelRequest,
+			Step:    1,
+			Request: &provider.Request{Messages: []provider.Message{provider.NewTextMessage(provider.RoleUser, "hi")}},
+		})
+		w.Record(loop.Event{
+			Type:     loop.EventModelResponse,
+			Step:     1,
+			Response: &provider.Response{Message: provider.NewTextMessage(provider.RoleAssistant, "hello"), StopReason: provider.StopReasonEndTurn},
+		})
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--session", doneSession},
+			&stdout,
+			&stderr,
+			unusedFactory,
+		)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "pass --prompt to continue") {
+			t.Errorf("stderr = %q, want assistant-ended error", stderr.String())
+		}
+	})
+
+	t.Run("corrupted session file fails fast", func(t *testing.T) {
+		corruptSession := filepath.Join(workDir, "corrupt.jsonl")
+		if err := os.WriteFile(corruptSession, []byte("not-json\n"), 0o600); err != nil {
+			t.Fatalf("write corrupt file: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--session", corruptSession, "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			unusedFactory,
+		)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "line 1") {
+			t.Errorf("stderr = %q, want line number in error", stderr.String())
+		}
+	})
 }

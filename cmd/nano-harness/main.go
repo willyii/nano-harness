@@ -60,6 +60,7 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	noTools := fs.Bool("no-tools", false, "Disable local tools for single-turn pure chat")
 	verbose := fs.Bool("verbose", false, "Print step and tool lifecycle events to stderr")
 	tracePath := fs.String("trace", "", "Append structured JSONL trajectory events to the given file path")
+	sessionPath := fs.String("session", "", "Load conversation history from and append trajectory events to the given JSONL file")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n\n")
@@ -85,19 +86,50 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 2
 	}
 
+	sessPath := strings.TrimSpace(*sessionPath)
+	trPath := strings.TrimSpace(*tracePath)
+	if sessPath != "" && trPath != "" {
+		fmt.Fprintf(stderr, "error: --session and --trace are mutually exclusive\n")
+		return 2
+	}
+
 	cfg, err := config.Load(*envFile)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	if *prompt == "" {
+	if *prompt == "" && sessPath == "" {
 		displayModel := cfg.DefaultModel
 		if m := strings.TrimSpace(*modelOverride); m != "" {
 			displayModel = m
 		}
 		fmt.Fprintf(stdout, "nano-harness %s (model=%s, workdir=%s)\n", version, displayModel, cfg.WorkDir)
 		return 0
+	}
+
+	var history []provider.Message
+	if sessPath != "" {
+		loaded, err := trace.LoadHistory(sessPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		history = loaded
+	}
+
+	if *prompt != "" {
+		history = append(history, provider.NewTextMessage(provider.RoleUser, *prompt))
+	} else {
+		if len(history) == 0 {
+			fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
+			return 2
+		}
+		lastRole := history[len(history)-1].Role
+		if lastRole != provider.RoleTool && lastRole != provider.RoleUser {
+			fmt.Fprintf(stderr, "error: session already ended with an assistant reply; pass --prompt to continue\n")
+			return 2
+		}
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -127,8 +159,12 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	}
 
 	var traceWriter *trace.Writer
-	if p := strings.TrimSpace(*tracePath); p != "" {
-		tw, err := trace.OpenFile(p, "")
+	outputTracePath := trPath
+	if sessPath != "" {
+		outputTracePath = sessPath
+	}
+	if outputTracePath != "" {
+		tw, err := trace.OpenFile(outputTracePath, "")
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -176,9 +212,7 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 1
 	}
 
-	res, runErr := runner.Run(ctx, []provider.Message{
-		provider.NewTextMessage(provider.RoleUser, *prompt),
-	})
+	res, runErr := runner.Run(ctx, history)
 
 	var traceErr error
 	if traceWriter != nil {
@@ -193,6 +227,9 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	if runErr != nil {
 		fmt.Fprintf(stderr, "error: %v\n", runErr)
+		if sessPath != "" && errors.Is(runErr, loop.ErrMaxStepsReached) {
+			fmt.Fprintf(stderr, "hint: session saved to %s; resume with: nano-harness --session %s\n", sessPath, sessPath)
+		}
 		return 1
 	}
 	if traceErr != nil {

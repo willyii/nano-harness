@@ -28,4 +28,7 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | [0003](./0003-core-agent-loop.md) | Core Agent Loop & Event Stream | Implemented | 2026-12-24 | 2026-12-24 |
 | [0004](./0004-tool-runtime-and-local-tools.md) | Tool Runtime, Local Tools & CLI Loop Integration | Implemented | 2026-12-24 | 2026-12-24 |
 | [0005](./0005-trajectory-tracing-and-observability.md) | Trajectory Tracing & Prompt Observability | Implemented | 2026-12-24 | 2026-12-24 |
-| [0006](./0006-conversation-sessions-and-resume.md) | Conversation Sessions & Resume | Draft (TODO) | 2026-12-24 | 2026-12-24 |
+| [0006](./0006-conversation-sessions-and-resume.md) | Conversation Sessions & Resume | Implemented | 2026-12-24 | 2026-12-25 |
+| [0007](./0007-session-storage-and-database.md) | Session Storage Abstraction & Database Backend | Draft (TODO) | 2026-12-25 | 2026-12-25 |
+| [0008](./0008-context-compaction-and-summarization.md) | Context Compaction & Summarization | Draft (TODO) | 2026-12-25 | 2026-12-25 |
+| [0009](./0009-branching-and-time-travel-editing.md) | Conversation Branching & Time-Travel Editing | Draft (TODO) | 2026-12-25 | 2026-12-25 |

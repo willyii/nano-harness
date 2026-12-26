@@ -37,7 +37,7 @@ flowchart LR
 - **Agent Loop (`internal/loop`)** *(Implemented — RFC-0003)*: Stateless, concurrency-safe multi-turn `Runner` with deterministic stop conditions and structured lifecycle events.
 - **Tool Runtime (`internal/tool`)** *(Implemented — RFC-0004)*: `Tool` registry and workspace-confined local tools (`read_file`, `list_dir`, `bash`) wired into the CLI.
 - **Observability (`internal/trace`)** *(Implemented — RFC-0005)*: Zero-dependency, append-friendly JSONL trajectory tracing (`--trace`) capturing full requests, responses, and tool calls.
-- **Context, Sessions & Memory** *(Planned — RFC-0006)*: Conversation session persistence, resuming prior conversations, and context compaction.
+- **Conversation Sessions & Resume (`internal/trace`, CLI)** *(Implemented — RFC-0006)*: Durable multi-turn sessions (`--session`) reconstructed directly from JSONL trace files, including seamless continuation after `--max-steps`.
 - **Evaluation** *(Planned)*: Reproducible harnesses for replaying and evaluating agent trajectories.
 
 ## Development Workflow
@@ -83,6 +83,14 @@ go run ./cmd/nano-harness --max-steps 5 --show-thoughts --prompt "Explain Go int
 go run ./cmd/nano-harness --trace traces/conv-001.jsonl --verbose --prompt "List the files in this repo"
 jq 'select(.type == "model_request" and .step == 1) | .request' traces/conv-001.jsonl
 
+# Multi-turn conversation sessions (loads prior history and appends new events to the same JSONL file)
+go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "Remember the code word: MANGO."
+go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "What was the code word?"
+
+# Resume seamlessly after hitting --max-steps (omit --prompt to continue from saved tool results)
+go run ./cmd/nano-harness --session traces/maxsteps.jsonl --max-steps 2 --verbose --prompt "Inspect the repository and summarize its packages"
+go run ./cmd/nano-harness --session traces/maxsteps.jsonl --verbose
+
 # Build local binary
 go build -o bin/nano-harness ./cmd/nano-harness
 ```
@@ -102,7 +110,7 @@ go test -race -v ./...
 - [x] Implement minimal agent loop + first tool
 - [x] Add tracing / trajectory logging
 - [x] Prepare for public open-source release
-- [ ] Add conversation sessions & resume (`RFC-0006`)
+- [x] Add conversation sessions & resume (`RFC-0006`)
 - [ ] Add evaluation harness & examples
 
 ## License
