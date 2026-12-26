@@ -9,14 +9,18 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/WillYii/nano-harness/internal/config"
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/provider/gemini"
+	"github.com/WillYii/nano-harness/internal/store"
+	"github.com/WillYii/nano-harness/internal/store/sqlite"
 	"github.com/WillYii/nano-harness/internal/tool"
 	"github.com/WillYii/nano-harness/internal/trace"
 )
@@ -28,7 +32,19 @@ var _ loop.ToolExecutor = (*tool.Registry)(nil)
 // version can be overridden at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
-const runTimeout = 3 * time.Minute
+const (
+	runTimeout      = 3 * time.Minute
+	finishTimeout   = 5 * time.Second
+	maxSessionIDLen = 128
+)
+
+type sessionMode int
+
+const (
+	sessionModeNone sessionMode = iota
+	sessionModeLegacyJSONL
+	sessionModeSQLite
+)
 
 type providerFactory func(ctx context.Context, cfg config.Config) (provider.Provider, error)
 
@@ -60,7 +76,8 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	noTools := fs.Bool("no-tools", false, "Disable local tools for single-turn pure chat")
 	verbose := fs.Bool("verbose", false, "Print step and tool lifecycle events to stderr")
 	tracePath := fs.String("trace", "", "Append structured JSONL trajectory events to the given file path")
-	sessionPath := fs.String("session", "", "Load conversation history from and append trajectory events to the given JSONL file")
+	sessionArg := fs.String("session", "", "Session ID (SQLite) or .jsonl file path for multi-turn persistence")
+	dbPath := fs.String("db", "", "Path to SQLite session database (overrides NANO_HARNESS_DB)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n\n")
@@ -86,11 +103,36 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 2
 	}
 
-	sessPath := strings.TrimSpace(*sessionPath)
+	sessionSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "session" {
+			sessionSet = true
+		}
+	})
+
 	trPath := strings.TrimSpace(*tracePath)
-	if sessPath != "" && trPath != "" {
-		fmt.Fprintf(stderr, "error: --session and --trace are mutually exclusive\n")
-		return 2
+	mode := sessionModeNone
+	var sessPath string
+	var sessionID string
+
+	if sessionSet {
+		trimmed := strings.TrimSpace(*sessionArg)
+		if isLegacyJSONLSession(trimmed) {
+			mode = sessionModeLegacyJSONL
+			sessPath = trimmed
+			if trPath != "" {
+				fmt.Fprintf(stderr, "error: --session (JSONL file) and --trace are mutually exclusive\n")
+				return 2
+			}
+		} else {
+			id, err := validateSessionID(*sessionArg)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: invalid --session: %v\n", err)
+				return 2
+			}
+			mode = sessionModeSQLite
+			sessionID = id
+		}
 	}
 
 	cfg, err := config.Load(*envFile)
@@ -99,27 +141,77 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 1
 	}
 
-	if *prompt == "" && sessPath == "" {
-		displayModel := cfg.DefaultModel
-		if m := strings.TrimSpace(*modelOverride); m != "" {
-			displayModel = m
-		}
-		fmt.Fprintf(stdout, "nano-harness %s (model=%s, workdir=%s)\n", version, displayModel, cfg.WorkDir)
+	effectiveModel := cfg.DefaultModel
+	if m := strings.TrimSpace(*modelOverride); m != "" {
+		effectiveModel = m
+	}
+	effectiveDBPath := cfg.DBPath
+	if d := strings.TrimSpace(*dbPath); d != "" {
+		effectiveDBPath = d
+	}
+
+	if *prompt == "" && mode == sessionModeNone {
+		fmt.Fprintf(stdout, "nano-harness %s (model=%s, workdir=%s)\n", version, effectiveModel, cfg.WorkDir)
 		return 0
 	}
 
-	var history []provider.Message
-	if sessPath != "" {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ctx, cancel := context.WithTimeout(sigCtx, runTimeout)
+	defer cancel()
+
+	var (
+		history            []provider.Message
+		sessionStore       store.Store
+		isNewSQLiteSession bool
+	)
+
+	switch mode {
+	case sessionModeLegacyJSONL:
 		loaded, err := trace.LoadHistory(sessPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 		history = loaded
+
+	case sessionModeSQLite:
+		s, err := sqlite.Open(effectiveDBPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		sessionStore = s
+		defer func() { _ = sessionStore.Close() }()
+
+		_, err = sessionStore.GetSession(ctx, sessionID)
+		if err != nil {
+			if errors.Is(err, store.ErrSessionNotFound) {
+				if *prompt == "" {
+					fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
+					return 2
+				}
+				isNewSQLiteSession = true
+			} else {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+		} else {
+			loaded, err := sessionStore.LoadHistory(ctx, sessionID)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			history = loaded
+		}
 	}
 
+	var initialMessages []provider.Message
 	if *prompt != "" {
-		history = append(history, provider.NewTextMessage(provider.RoleUser, *prompt))
+		userMsg := provider.NewTextMessage(provider.RoleUser, *prompt)
+		history = append(history, userMsg)
+		initialMessages = []provider.Message{userMsg}
 	} else {
 		if len(history) == 0 {
 			fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
@@ -131,12 +223,6 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 			return 2
 		}
 	}
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	ctx, cancel := context.WithTimeout(sigCtx, runTimeout)
-	defer cancel()
 
 	p, err := factory(ctx, cfg)
 	if err != nil {
@@ -160,7 +246,7 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	var traceWriter *trace.Writer
 	outputTracePath := trPath
-	if sessPath != "" {
+	if mode == sessionModeLegacyJSONL {
 		outputTracePath = sessPath
 	}
 	if outputTracePath != "" {
@@ -173,7 +259,32 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		defer func() { _ = traceWriter.Close() }()
 	}
 
+	var runWriter store.RunWriter
+	if mode == sessionModeSQLite {
+		if isNewSQLiteSession {
+			if _, err := sessionStore.CreateSession(ctx, store.Session{
+				ID:      sessionID,
+				WorkDir: cfg.WorkDir,
+				Model:   effectiveModel,
+			}); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+		}
+		rw, err := sessionStore.BeginRun(ctx, sessionID, store.Run{
+			Model: effectiveModel,
+		}, initialMessages)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		runWriter = rw
+	}
+
 	onEvent := func(ev loop.Event) {
+		if runWriter != nil {
+			runWriter.Record(ev)
+		}
 		if traceWriter != nil {
 			traceWriter.Record(ev)
 		}
@@ -214,6 +325,20 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	res, runErr := runner.Run(ctx, history)
 
+	var storeErr error
+	if runWriter != nil {
+		storeErr = runWriter.Err()
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), finishTimeout)
+		finishErr := runWriter.Finish(finishCtx, res, runErr)
+		finishCancel()
+		if finishErr != nil && storeErr == nil {
+			storeErr = finishErr
+		}
+		if storeErr != nil {
+			fmt.Fprintf(stderr, "error: store: %v\n", storeErr)
+		}
+	}
+
 	var traceErr error
 	if traceWriter != nil {
 		traceErr = traceWriter.Err()
@@ -227,12 +352,21 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	if runErr != nil {
 		fmt.Fprintf(stderr, "error: %v\n", runErr)
-		if sessPath != "" && errors.Is(runErr, loop.ErrMaxStepsReached) {
-			fmt.Fprintf(stderr, "hint: session saved to %s; resume with: nano-harness --session %s\n", sessPath, sessPath)
+		if errors.Is(runErr, loop.ErrMaxStepsReached) {
+			switch mode {
+			case sessionModeLegacyJSONL:
+				fmt.Fprintf(stderr, "hint: session saved to %s; resume with: nano-harness --session %s\n", sessPath, sessPath)
+			case sessionModeSQLite:
+				if dbOverride := strings.TrimSpace(*dbPath); dbOverride != "" {
+					fmt.Fprintf(stderr, "hint: session %q saved; resume with: nano-harness --db %s --session %s\n", sessionID, dbOverride, sessionID)
+				} else {
+					fmt.Fprintf(stderr, "hint: session %q saved; resume with: nano-harness --session %s\n", sessionID, sessionID)
+				}
+			}
 		}
 		return 1
 	}
-	if traceErr != nil {
+	if storeErr != nil || traceErr != nil {
 		return 1
 	}
 
@@ -244,6 +378,28 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 	}
 
 	return 0
+}
+
+func isLegacyJSONLSession(val string) bool {
+	return strings.HasSuffix(val, ".jsonl") ||
+		strings.ContainsRune(val, '/') ||
+		strings.ContainsRune(val, filepath.Separator)
+}
+
+func validateSessionID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", errors.New("session ID must not be empty")
+	}
+	if len(id) > maxSessionIDLen {
+		return "", fmt.Errorf("session ID exceeds maximum length of %d characters", maxSessionIDLen)
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) {
+			return "", errors.New("session ID must not contain control characters")
+		}
+	}
+	return id, nil
 }
 
 func formatToolArgs(args map[string]any) string {

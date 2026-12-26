@@ -14,6 +14,8 @@ import (
 	"github.com/WillYii/nano-harness/internal/config"
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
+	"github.com/WillYii/nano-harness/internal/store"
+	"github.com/WillYii/nano-harness/internal/store/sqlite"
 	"github.com/WillYii/nano-harness/internal/trace"
 )
 
@@ -77,7 +79,7 @@ func TestRunHelp(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 	helpText := stderr.String()
-	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose", "-trace", "-session"} {
+	for _, flagName := range []string{"-version", "-env-file", "-prompt", "-model", "-show-thoughts", "-max-steps", "-no-tools", "-verbose", "-trace", "-session", "-db"} {
 		if !strings.Contains(helpText, flagName) {
 			t.Errorf("help output missing %q:\n%s", flagName, helpText)
 		}
@@ -902,6 +904,446 @@ func TestRunSessionErrorCases(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "line 1") {
 			t.Errorf("stderr = %q, want line number in error", stderr.String())
+		}
+	})
+}
+
+func TestRunSQLiteSessionCreateAndMultiTurnResume(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+	dbPath := filepath.Join(workDir, "data", "test.db")
+
+	// Run 1: create new SQLite session with thought + signature.
+	var run1Messages []provider.Message
+	factory1 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				run1Messages = req.Messages
+				return provider.Response{
+					Message: provider.Message{
+						Role: provider.RoleAssistant,
+						Parts: []provider.Part{
+							{Kind: provider.PartThought, Text: "storing MANGO", ThoughtSignature: []byte{0x0a, 0x0b, 0x0c}},
+							{Kind: provider.PartText, Text: "Got it, code word is MANGO."},
+						},
+					},
+					StopReason: provider.StopReasonEndTurn,
+					Usage:      provider.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+					Model:      "gemini-test",
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout1, stderr1 bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--no-tools", "--db", dbPath, "--session", "demo", "--prompt", "Remember code word: MANGO."},
+		&stdout1,
+		&stderr1,
+		factory1,
+	)
+	if code != 0 {
+		t.Fatalf("run 1 exit code = %d, want 0 (stderr: %s)", code, stderr1.String())
+	}
+	if stdout1.String() != "Got it, code word is MANGO.\n" {
+		t.Errorf("run 1 stdout = %q, want %q", stdout1.String(), "Got it, code word is MANGO.\n")
+	}
+	if len(run1Messages) != 1 || run1Messages[0].Text() != "Remember code word: MANGO." {
+		t.Fatalf("run 1 messages = %+v, want 1 initial user message", run1Messages)
+	}
+
+	// Run 2: resume the same SQLite session with a follow-up prompt.
+	var run2Messages []provider.Message
+	factory2 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				run2Messages = req.Messages
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "MANGO"),
+					StopReason: provider.StopReasonEndTurn,
+					Usage:      provider.Usage{InputTokens: 20, OutputTokens: 3, TotalTokens: 23},
+					Model:      "gemini-test",
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout2, stderr2 bytes.Buffer
+	code = runWithFactory(
+		[]string{"--env-file", missingEnv, "--no-tools", "--db", dbPath, "--session", "demo", "--prompt", "What was the code word?"},
+		&stdout2,
+		&stderr2,
+		factory2,
+	)
+	if code != 0 {
+		t.Fatalf("run 2 exit code = %d, want 0 (stderr: %s)", code, stderr2.String())
+	}
+	if stdout2.String() != "MANGO\n" {
+		t.Errorf("run 2 stdout = %q, want %q", stdout2.String(), "MANGO\n")
+	}
+	if len(run2Messages) != 3 {
+		t.Fatalf("run 2 messages len = %d, want 3 (got %+v)", len(run2Messages), run2Messages)
+	}
+	if run2Messages[0].Role != provider.RoleUser || run2Messages[0].Text() != "Remember code word: MANGO." {
+		t.Errorf("run 2 msg[0] = %+v", run2Messages[0])
+	}
+	if run2Messages[1].Role != provider.RoleAssistant || run2Messages[1].Text() != "Got it, code word is MANGO." {
+		t.Errorf("run 2 msg[1] = %+v", run2Messages[1])
+	}
+	if run2Messages[1].Parts[0].Kind != provider.PartThought || run2Messages[1].Parts[0].Text != "storing MANGO" {
+		t.Errorf("run 2 msg[1] thought part = %+v", run2Messages[1].Parts[0])
+	}
+	if !bytes.Equal(run2Messages[1].Parts[0].ThoughtSignature, []byte{0x0a, 0x0b, 0x0c}) {
+		t.Errorf("run 2 msg[1] thought signature = %x, want 0a0b0c", run2Messages[1].Parts[0].ThoughtSignature)
+	}
+	if run2Messages[2].Role != provider.RoleUser || run2Messages[2].Text() != "What was the code word?" {
+		t.Errorf("run 2 msg[2] = %+v", run2Messages[2])
+	}
+
+	// Verify persisted SQLite rows in sessions, runs, messages, and events.
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	sess, err := st.GetSession(ctx, "demo")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sess.RunCount != 2 {
+		t.Errorf("sess.RunCount = %d, want 2", sess.RunCount)
+	}
+
+	runs, err := st.ListRuns(ctx, "demo")
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("len(runs) = %d, want 2", len(runs))
+	}
+	for i, r := range runs {
+		if r.FinishedAt == nil {
+			t.Errorf("run[%d].FinishedAt is nil", i)
+		}
+		if r.StopReason != loop.StopReasonCompleted {
+			t.Errorf("run[%d].StopReason = %q, want %q", i, r.StopReason, loop.StopReasonCompleted)
+		}
+	}
+
+	hist, err := st.LoadHistory(ctx, "demo")
+	if err != nil {
+		t.Fatalf("LoadHistory: %v", err)
+	}
+	if len(hist) != 4 {
+		t.Fatalf("len(history) = %d, want 4", len(hist))
+	}
+
+	events, err := st.ListEvents(ctx, "demo", "")
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	// Each single-turn run emits 5 events: run_started, turn_started, model_request, model_response, run_completed.
+	if len(events) != 10 {
+		t.Fatalf("len(events) = %d, want 10", len(events))
+	}
+	// Verify run 2 model_request reconstructed all 3 messages losslessly.
+	var run2Req *provider.Request
+	for _, ev := range events {
+		if ev.RunID == runs[1].ID && ev.Type == loop.EventModelRequest {
+			run2Req = ev.Request
+		}
+	}
+	if run2Req == nil || len(run2Req.Messages) != 3 {
+		t.Fatalf("reconstructed run 2 request = %+v, want 3 messages", run2Req)
+	}
+}
+
+func TestRunSQLiteSessionResumeAfterMaxStepsWithoutPrompt(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "item.txt"), []byte("sqlite payload\n"), 0o600); err != nil {
+		t.Fatalf("write item.txt: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	missingEnv := filepath.Join(workDir, "missing.env")
+	dbPath := filepath.Join(workDir, "sessions.db")
+
+	// Run 1: hits --max-steps 1 after executing read_file tool call.
+	factory1 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				return provider.Response{
+					Message: provider.Message{
+						Role: provider.RoleAssistant,
+						Parts: []provider.Part{
+							{
+								Kind: provider.PartToolCall,
+								ToolCall: &provider.ToolCall{
+									ID:   "call-1",
+									Name: "read_file",
+									Args: map[string]any{"path": "item.txt"},
+								},
+							},
+						},
+					},
+					StopReason: provider.StopReasonToolCalls,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout1, stderr1 bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--db", dbPath, "--session", "maxsteps-demo", "--max-steps", "1", "--prompt", "Read item.txt"},
+		&stdout1,
+		&stderr1,
+		factory1,
+	)
+	if code != 1 {
+		t.Fatalf("run 1 exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr1.String(), "--session maxsteps-demo") {
+		t.Errorf("run 1 stderr = %q, want resume hint for maxsteps-demo", stderr1.String())
+	}
+
+	// Run 2: resume without --prompt; provider receives RoleTool tail and completes.
+	var run2Messages []provider.Message
+	factory2 := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				run2Messages = req.Messages
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "item.txt has sqlite payload"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout2, stderr2 bytes.Buffer
+	code = runWithFactory(
+		[]string{"--env-file", missingEnv, "--db", dbPath, "--session", "maxsteps-demo"},
+		&stdout2,
+		&stderr2,
+		factory2,
+	)
+	if code != 0 {
+		t.Fatalf("run 2 exit code = %d, want 0 (stderr: %s)", code, stderr2.String())
+	}
+	if stdout2.String() != "item.txt has sqlite payload\n" {
+		t.Errorf("run 2 stdout = %q, want %q", stdout2.String(), "item.txt has sqlite payload\n")
+	}
+	if len(run2Messages) != 3 {
+		t.Fatalf("run 2 messages len = %d, want 3 (got %+v)", len(run2Messages), run2Messages)
+	}
+	if run2Messages[2].Role != provider.RoleTool {
+		t.Fatalf("run 2 last message role = %q, want %q", run2Messages[2].Role, provider.RoleTool)
+	}
+	if got, _ := run2Messages[2].Parts[0].ToolResult.Content["content"].(string); got != "sqlite payload" {
+		t.Errorf("run 2 tool result content = %q, want %q", got, "sqlite payload")
+	}
+}
+
+func TestRunSQLiteSessionCombinedWithTrace(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+	dbPath := filepath.Join(workDir, "sessions.db")
+	tracePath := filepath.Join(workDir, "traces", "tee.jsonl")
+
+	factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "teed reply"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithFactory(
+		[]string{"--env-file", missingEnv, "--no-tools", "--db", dbPath, "--session", "tee-session", "--trace", tracePath, "--prompt", "hello tee"},
+		&stdout,
+		&stderr,
+		factory,
+	)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if stdout.String() != "teed reply\n" {
+		t.Errorf("stdout = %q, want %q", stdout.String(), "teed reply\n")
+	}
+
+	// Verify SQLite recorded the session and events.
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	events, err := st.ListEvents(context.Background(), "tee-session", "")
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if len(events) != 5 {
+		t.Fatalf("sqlite events = %d, want 5", len(events))
+	}
+
+	// Verify JSONL trace file also recorded the exact same run events.
+	traceRecords := readTraceRecords(t, tracePath)
+	if len(traceRecords) != 5 {
+		t.Fatalf("trace records = %d, want 5", len(traceRecords))
+	}
+	if traceRecords[2].Type != loop.EventModelRequest || traceRecords[2].Request == nil || traceRecords[2].Request.Messages[0].Text() != "hello tee" {
+		t.Errorf("trace model_request = %+v", traceRecords[2])
+	}
+}
+
+func TestRunStatelessAndLegacyJSONLDoNotCreateSQLiteDB(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+
+	factory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		return fakeProvider{
+			generate: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				return provider.Response{
+					Message:    provider.NewTextMessage(provider.RoleAssistant, "ok"),
+					StopReason: provider.StopReasonEndTurn,
+				}, nil
+			},
+		}, nil
+	}
+
+	t.Run("stateless prompt does not create db", func(t *testing.T) {
+		dbPath := filepath.Join(workDir, "stateless.db")
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--no-tools", "--db", dbPath, "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			factory,
+		)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+		}
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s not to exist for stateless run, stat err = %v", dbPath, err)
+		}
+	})
+
+	t.Run("legacy jsonl session does not create db", func(t *testing.T) {
+		dbPath := filepath.Join(workDir, "legacy-unused.db")
+		legacyPath := filepath.Join(workDir, "legacy.jsonl")
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--no-tools", "--db", dbPath, "--session", legacyPath, "--prompt", "hi legacy"},
+			&stdout,
+			&stderr,
+			factory,
+		)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+		}
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected %s not to exist for legacy JSONL session, stat err = %v", dbPath, err)
+		}
+		records := readTraceRecords(t, legacyPath)
+		if len(records) != 5 {
+			t.Errorf("legacy jsonl records = %d, want 5", len(records))
+		}
+	})
+
+	t.Run("legacy jsonl session with trace returns exit 2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--session", "legacy.jsonl", "--trace", "other.jsonl", "--prompt", "hi"},
+			&stdout,
+			&stderr,
+			func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+				t.Fatal("provider factory should not be called")
+				return nil, nil
+			},
+		)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "mutually exclusive") {
+			t.Errorf("stderr = %q, want mutual exclusion error", stderr.String())
+		}
+	})
+}
+
+func TestRunSQLiteSessionValidationAndErrorCases(t *testing.T) {
+	workDir := t.TempDir()
+	missingEnv := filepath.Join(workDir, "missing.env")
+	unusedFactory := func(ctx context.Context, cfg config.Config) (provider.Provider, error) {
+		t.Fatal("provider factory should not be called")
+		return nil, nil
+	}
+
+	invalidIDs := []struct {
+		name string
+		val  string
+	}{
+		{name: "empty", val: ""},
+		{name: "whitespace only", val: "   "},
+		{name: "control newline", val: "bad\nid"},
+		{name: "control nul", val: "bad\x00id"},
+		{name: "too long", val: strings.Repeat("a", 129)},
+	}
+
+	for _, tc := range invalidIDs {
+		t.Run("invalid session id: "+tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(workDir, "invalid-"+tc.name+".db")
+			var stdout, stderr bytes.Buffer
+			code := runWithFactory(
+				[]string{"--env-file", missingEnv, "--db", dbPath, "--session", tc.val, "--prompt", "hi"},
+				&stdout,
+				&stderr,
+				unusedFactory,
+			)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2 (stderr: %s)", code, stderr.String())
+			}
+			if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected db %s not to be created on invalid session ID", dbPath)
+			}
+		})
+	}
+
+	t.Run("new sqlite session without prompt fails without creating empty session", func(t *testing.T) {
+		dbPath := filepath.Join(workDir, "no-empty.db")
+		var stdout, stderr bytes.Buffer
+		code := runWithFactory(
+			[]string{"--env-file", missingEnv, "--db", dbPath, "--session", "empty-check"},
+			&stdout,
+			&stderr,
+			unusedFactory,
+		)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2 (stderr: %s)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "--prompt is required") {
+			t.Errorf("stderr = %q, want --prompt required error", stderr.String())
+		}
+		st, err := sqlite.Open(dbPath)
+		if err != nil {
+			t.Fatalf("sqlite.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		if _, err := st.GetSession(context.Background(), "empty-check"); !errors.Is(err, store.ErrSessionNotFound) {
+			t.Errorf("GetSession err = %v, want store.ErrSessionNotFound", err)
 		}
 	})
 }

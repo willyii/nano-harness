@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -11,36 +12,42 @@ const (
 	// DefaultGeminiModel is the default Gemini model used when GEMINI_MODEL is unset or empty.
 	DefaultGeminiModel = "gemini-3.5-flash-lite"
 
-	envGeminiAPIKey = "GEMINI_API_KEY"
-	envGeminiModel  = "GEMINI_MODEL"
+	envGeminiAPIKey  = "GEMINI_API_KEY"
+	envGeminiModel   = "GEMINI_MODEL"
+	envNanoHarnessDB = "NANO_HARNESS_DB"
 
 	redactedValue = "[REDACTED]"
 )
+
+var userHomeDir = os.UserHomeDir
 
 // Config holds runtime configuration loaded from the environment.
 type Config struct {
 	GeminiAPIKey string
 	DefaultModel string
 	WorkDir      string
+	DBPath       string
 }
 
 // String returns a safe string representation of Config with secrets redacted.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q}",
+		"Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q}",
 		c.redactedAPIKey(),
 		c.DefaultModel,
 		c.WorkDir,
+		c.DBPath,
 	)
 }
 
 // GoString returns a safe Go-syntax representation of Config with secrets redacted.
 func (c Config) GoString() string {
 	return fmt.Sprintf(
-		"config.Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q}",
+		"config.Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q}",
 		c.redactedAPIKey(),
 		c.DefaultModel,
 		c.WorkDir,
+		c.DBPath,
 	)
 }
 
@@ -70,12 +77,24 @@ func Load(envFile string) (Config, error) {
 	if strings.TrimSpace(model) == "" {
 		model = DefaultGeminiModel
 	}
+	dbPath, _ := lookupEnv(envNanoHarnessDB, fileValues)
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = defaultDBPath()
+	}
 
 	return Config{
 		GeminiAPIKey: apiKey,
 		DefaultModel: model,
 		WorkDir:      workDir,
+		DBPath:       dbPath,
 	}, nil
+}
+
+func defaultDBPath() string {
+	if home, err := userHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".nano-harness", "sessions.db")
+	}
+	return filepath.Join(".nano-harness", "sessions.db")
 }
 
 func lookupEnv(key string, fallback map[string]string) (string, bool) {

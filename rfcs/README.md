@@ -36,5 +36,5 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 | [0008](./0008-context-compaction-and-summarization.md) | Context Compaction & Summarization | Draft (TODO) | 0006, 0011 | 2026-12-25 | 2026-12-25 |
 | [0009](./0009-branching-and-time-travel-editing.md) | Conversation Branching & Time-Travel Editing | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
 | [0010](./0010-agent-service-and-conversation-api.md) | Agent Service & Conversation Management API | Draft (TODO) | 0011 | 2026-12-25 | 2026-12-25 |
-| [0011](./0011-session-store-and-sqlite-backend.md) | Session Store Interface & SQLite Backend | Approved | 0006 | 2026-12-25 | 2026-12-25 |
+| [0011](./0011-session-store-and-sqlite-backend.md) | Session Store Interface & SQLite Backend | Implemented | 0006 | 2026-12-25 | 2026-12-25 |
 | [0012](./0012-session-cli-management-and-jsonl-interop.md) | Session CLI Management & JSONL Interop | Draft | 0011 | 2026-12-25 | 2026-12-25 |

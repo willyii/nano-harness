@@ -1,6 +1,6 @@
 # RFC-0011: Session Store Interface & SQLite Backend
 
-- **Status**: Approved
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-25
@@ -260,18 +260,18 @@ See [RFC-0007](./0007-session-storage-and-database.md) Section 5 for the full st
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `gofmt -l .` outputs nothing.
-- [ ] `go vet ./...` exits `0` with zero warnings.
-- [ ] `go test -race -count=1 ./...` passes completely offline across all packages (including `internal/store/sqlite` and `cmd/nano-harness`).
-- [ ] `CGO_ENABLED=0 go build ./cmd/nano-harness` succeeds cleanly.
-- [ ] Dependency boundary check:
+- [x] `gofmt -l .` outputs nothing.
+- [x] `go vet ./...` exits `0` with zero warnings.
+- [x] `go test -race -count=1 ./...` passes completely offline across all packages (including `internal/store/sqlite` and `cmd/nano-harness`).
+- [x] `CGO_ENABLED=0 go build ./cmd/nano-harness` succeeds cleanly.
+- [x] Dependency boundary check:
   - `go list -f '{{.Imports}}' ./internal/store` contains only Go stdlib, `internal/loop`, and `internal/provider`.
   - `go list -f '{{.Imports}}' ./internal/loop` and `./internal/provider` have zero `store` or SQLite imports.
-- [ ] Round-trip SQLite CLI verification (offline fake or live provider):
+- [x] Round-trip SQLite CLI verification (offline fake or live provider):
   1. `nano-harness --db /tmp/test.db --session demo --prompt "Remember code word: MANGO."`
   2. `nano-harness --db /tmp/test.db --session demo --prompt "What was the code word?"` → recalls `MANGO`.
   3. Inspect `/tmp/test.db` with `sqlite3` to verify `sessions`, `runs`, `messages`, and `events` rows exist and `model_request` stores `message_ids` without duplicating message bodies.
-- [ ] Legacy `.jsonl` backwards compatibility: `nano-harness --session /tmp/legacy.jsonl --prompt "..."` still uses `internal/trace` without creating a SQLite DB.
+- [x] Legacy `.jsonl` backwards compatibility: `nano-harness --session /tmp/legacy.jsonl --prompt "..."` still uses `internal/trace` without creating a SQLite DB.
 
 ## 8. Open Questions
 
@@ -279,4 +279,14 @@ See [RFC-0007](./0007-session-storage-and-database.md) Section 5 for the full st
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Files added**:
+  - `internal/store/store.go` — zero-external-dep `Store`, `RunWriter`, value types, and sentinel errors (`internal/loop` and `internal/provider` untouched).
+  - `internal/store/sqlite/driver.go` — isolated `github.com/ncruces/go-sqlite3` (v0.39.0) driver setup, `Open(path)`, `SetMaxOpenConns(1)`, and WAL/foreign_keys/busy_timeout/synchronous PRAGMAs. Note: `ncruces/go-sqlite3` v0.39.0 embeds its WASM binary automatically without importing `ncruces/go-sqlite3/embed`.
+  - `internal/store/sqlite/migrate.go` — `PRAGMA user_version` migrations inside `BEGIN IMMEDIATE ... COMMIT` with `store.ErrUnsupportedSchema` guard.
+  - `internal/store/sqlite/sqlite.go` — normalized `sessions`/`runs`/`messages`/`events` persistence, O(N) `model_request` `message_ids` recording + lossless `ListEvents` reconstruction, ordered `RoleTool` batching, and active `parent_id` chain walking (`loadActiveMessages`) for crash-safe `LoadHistory` and `BeginRun` across multi-run recovery.
+  - `internal/store/sqlite/sqlite_test.go` — comprehensive unit, crash-recovery, schema-version, lossless reconstruction, and `-race` concurrency tests.
+- **Files modified**:
+  - `internal/config/config.go` & `internal/config/config_test.go` — added `DBPath` (`NANO_HARNESS_DB`, default `~/.nano-harness/sessions.db` with `.nano-harness/sessions.db` fallback).
+  - `cmd/nano-harness/main.go` & `cmd/nano-harness/main_test.go` — added `--db`, dual-mode `--session <id-or-path>`, lazy DB open, session ID validation (trimmed, non-empty, ≤128 chars, no control characters), and `--session <id> --trace <path>` teeing.
+  - `go.mod`, `go.sum`, `.env.example`, `README.md`.
+- **Follow-up**: Implement [RFC-0012](./0012-session-cli-management-and-jsonl-interop.md) for `sessions list|show|delete|export|import` CLI subcommands.

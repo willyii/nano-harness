@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -303,6 +304,7 @@ func TestConfigRedactsAPIKey(t *testing.T) {
 		GeminiAPIKey: "",
 		DefaultModel: DefaultGeminiModel,
 		WorkDir:      "/tmp/work",
+		DBPath:       "/tmp/sessions.db",
 	}
 	if strings.Contains(emptyCfg.String(), redactedValue) {
 		t.Errorf("empty GeminiAPIKey should not show %q: %s", redactedValue, emptyCfg.String())
@@ -310,4 +312,106 @@ func TestConfigRedactsAPIKey(t *testing.T) {
 	if strings.Contains(emptyCfg.GoString(), redactedValue) {
 		t.Errorf("empty GeminiAPIKey GoString should not show %q: %s", redactedValue, emptyCfg.GoString())
 	}
+	if !strings.Contains(emptyCfg.String(), emptyCfg.DBPath) {
+		t.Errorf("String() did not include DBPath %q: %s", emptyCfg.DBPath, emptyCfg.String())
+	}
+	if !strings.Contains(emptyCfg.GoString(), emptyCfg.DBPath) {
+		t.Errorf("GoString() did not include DBPath %q: %s", emptyCfg.DBPath, emptyCfg.GoString())
+	}
+}
+
+func TestLoadDBPath(t *testing.T) {
+	t.Run("default uses user home dir", func(t *testing.T) {
+		unsetEnv(t, "NANO_HARNESS_DB")
+
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatalf("os.UserHomeDir: %v", err)
+		}
+		want := filepath.Join(home, ".nano-harness", "sessions.db")
+
+		cfg, err := Load(filepath.Join(t.TempDir(), "missing.env"))
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.DBPath != want {
+			t.Errorf("DBPath = %q, want %q", cfg.DBPath, want)
+		}
+	})
+
+	t.Run("default falls back when UserHomeDir fails", func(t *testing.T) {
+		unsetEnv(t, "NANO_HARNESS_DB")
+
+		orig := userHomeDir
+		userHomeDir = func() (string, error) {
+			return "", errors.New("no home")
+		}
+		t.Cleanup(func() { userHomeDir = orig })
+
+		want := filepath.Join(".nano-harness", "sessions.db")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.DBPath != want {
+			t.Errorf("DBPath = %q, want %q", cfg.DBPath, want)
+		}
+	})
+
+	t.Run("OS env sets DBPath", func(t *testing.T) {
+		t.Setenv("NANO_HARNESS_DB", "/tmp/os-sessions.db")
+
+		cfg, err := Load(filepath.Join(t.TempDir(), "missing.env"))
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.DBPath != "/tmp/os-sessions.db" {
+			t.Errorf("DBPath = %q, want %q", cfg.DBPath, "/tmp/os-sessions.db")
+		}
+	})
+
+	t.Run("dotenv fallback sets DBPath", func(t *testing.T) {
+		unsetEnv(t, "NANO_HARNESS_DB")
+
+		envPath := writeTempEnvFile(t, ".env", "NANO_HARNESS_DB=/tmp/dotenv-sessions.db\n")
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.DBPath != "/tmp/dotenv-sessions.db" {
+			t.Errorf("DBPath = %q, want %q", cfg.DBPath, "/tmp/dotenv-sessions.db")
+		}
+	})
+
+	t.Run("OS env takes precedence over dotenv", func(t *testing.T) {
+		t.Setenv("NANO_HARNESS_DB", "/tmp/os-override.db")
+
+		envPath := writeTempEnvFile(t, ".env", "NANO_HARNESS_DB=/tmp/dotenv-sessions.db\n")
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.DBPath != "/tmp/os-override.db" {
+			t.Errorf("DBPath = %q, want %q", cfg.DBPath, "/tmp/os-override.db")
+		}
+	})
+
+	t.Run("explicitly empty OS env overrides dotenv and falls back to default", func(t *testing.T) {
+		t.Setenv("NANO_HARNESS_DB", "")
+
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatalf("os.UserHomeDir: %v", err)
+		}
+		want := filepath.Join(home, ".nano-harness", "sessions.db")
+
+		envPath := writeTempEnvFile(t, ".env", "NANO_HARNESS_DB=/tmp/dotenv-sessions.db\n")
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load returned unexpected error: %v", err)
+		}
+		if cfg.DBPath != want {
+			t.Errorf("DBPath = %q, want %q", cfg.DBPath, want)
+		}
+	})
 }

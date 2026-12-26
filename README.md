@@ -2,7 +2,7 @@
 
 > A minimal, hackable AI agent harness built from scratch.
 
-> **Status:** v0.1 MVP (active development). Core agent loop, Gemini provider, local tools, and JSONL trajectory tracing are implemented; RFC-driven iteration is ongoing.
+> **Status:** v0.1 MVP (active development). Core agent loop, Gemini provider, local tools, JSONL trajectory tracing, and SQLite-backed session storage are implemented; RFC-driven iteration is ongoing.
 
 ## Overview
 
@@ -19,6 +19,7 @@ flowchart LR
     ToolReg["internal/tool\nLocal Tools (RFC-0004)"]
     Observer["EventHandler\n(OnEvent Stream)"]
     Trace["internal/trace\nJSONL Tracer (RFC-0005)"]
+    Store["internal/store/sqlite\nSQLite Session Store (RFC-0011)"]
 
     Caller -->|"Run(ctx, history)"| Runner
     Runner -->|"Generate(ctx, req)"| Provider
@@ -27,6 +28,7 @@ flowchart LR
     Runner -->|"Lifecycle Events"| Observer
     Observer -.->|"renders / streams"| Caller
     Observer -.->|"records trajectory"| Trace
+    Observer -.->|"persists sessions"| Store
 ```
 
 *(See [RFC-0003](./rfcs/0003-core-agent-loop.md) for the full agent loop state machine and [rfcs/](./rfcs/README.md) for all design docs.)*
@@ -37,7 +39,7 @@ flowchart LR
 - **Agent Loop (`internal/loop`)** *(Implemented — RFC-0003)*: Stateless, concurrency-safe multi-turn `Runner` with deterministic stop conditions and structured lifecycle events.
 - **Tool Runtime (`internal/tool`)** *(Implemented — RFC-0004)*: `Tool` registry and workspace-confined local tools (`read_file`, `list_dir`, `bash`) wired into the CLI.
 - **Observability (`internal/trace`)** *(Implemented — RFC-0005)*: Zero-dependency, append-friendly JSONL trajectory tracing (`--trace`) capturing full requests, responses, and tool calls.
-- **Conversation Sessions & Resume (`internal/trace`, CLI)** *(Implemented — RFC-0006)*: Durable multi-turn sessions (`--session`) reconstructed directly from JSONL trace files, including seamless continuation after `--max-steps`.
+- **Conversation Sessions & SQLite Store (`internal/store`, `internal/store/sqlite`, CLI)** *(Implemented — RFC-0006, RFC-0011)*: Durable multi-turn sessions (`--session <id>`) stored in a zero-CGO SQLite database (`~/.nano-harness/sessions.db`, configurable via `NANO_HARNESS_DB` or `--db`), with seamless `--max-steps` continuation, optional `--trace` teeing, and backwards-compatible `.jsonl` file sessions (`--session path/to/file.jsonl`).
 - **Evaluation** *(Planned)*: Reproducible harnesses for replaying and evaluating agent trajectories.
 
 ## Development Workflow
@@ -83,13 +85,20 @@ go run ./cmd/nano-harness --max-steps 5 --show-thoughts --prompt "Explain Go int
 go run ./cmd/nano-harness --trace traces/conv-001.jsonl --verbose --prompt "List the files in this repo"
 jq 'select(.type == "model_request" and .step == 1) | .request' traces/conv-001.jsonl
 
-# Multi-turn conversation sessions (loads prior history and appends new events to the same JSONL file)
-go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "Remember the code word: MANGO."
-go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "What was the code word?"
+# Multi-turn conversation sessions backed by SQLite (defaults to ~/.nano-harness/sessions.db; override via --db or NANO_HARNESS_DB)
+go run ./cmd/nano-harness --session demo --prompt "Remember the code word: MANGO."
+go run ./cmd/nano-harness --session demo --prompt "What was the code word?"
+
+# Use a custom SQLite database path and tee raw JSONL trajectory events to --trace at the same time
+go run ./cmd/nano-harness --db /tmp/sessions.db --session demo --trace traces/demo.jsonl --prompt "Summarize our conversation"
 
 # Resume seamlessly after hitting --max-steps (omit --prompt to continue from saved tool results)
-go run ./cmd/nano-harness --session traces/maxsteps.jsonl --max-steps 2 --verbose --prompt "Inspect the repository and summarize its packages"
-go run ./cmd/nano-harness --session traces/maxsteps.jsonl --verbose
+go run ./cmd/nano-harness --session maxsteps-demo --max-steps 2 --verbose --prompt "Inspect the repository and summarize its packages"
+go run ./cmd/nano-harness --session maxsteps-demo --verbose
+
+# Legacy RFC-0006 JSONL file session mode (triggered when --session ends with .jsonl or contains a path separator)
+go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "Remember the code word: MANGO."
+go run ./cmd/nano-harness --session traces/demo.jsonl --prompt "What was the code word?"
 
 # Build local binary
 go build -o bin/nano-harness ./cmd/nano-harness
@@ -111,6 +120,7 @@ go test -race -v ./...
 - [x] Add tracing / trajectory logging
 - [x] Prepare for public open-source release
 - [x] Add conversation sessions & resume (`RFC-0006`)
+- [x] Add SQLite session store backend (`RFC-0011`)
 - [ ] Add evaluation harness & examples
 
 ## License

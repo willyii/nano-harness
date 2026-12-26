@@ -1,0 +1,1236 @@
+package sqlite
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/WillYii/nano-harness/internal/loop"
+	"github.com/WillYii/nano-harness/internal/provider"
+	"github.com/WillYii/nano-harness/internal/store"
+)
+
+var (
+	_ store.Store     = (*Store)(nil)
+	_ store.RunWriter = (*runWriter)(nil)
+)
+
+// Store implements store.Store backed by a local SQLite database.
+type Store struct {
+	db *sql.DB
+}
+
+// Close closes the underlying SQLite database handle.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// CreateSession inserts a new session row. Returns store.ErrSessionExists if a
+// session with the same ID already exists.
+func (s *Store) CreateSession(ctx context.Context, sess store.Session) (store.Session, error) {
+	if strings.TrimSpace(sess.ID) == "" {
+		id, err := generateID()
+		if err != nil {
+			return store.Session{}, fmt.Errorf("sqlite: generate session id: %w", err)
+		}
+		sess.ID = id
+	}
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = time.Now().UTC()
+	} else {
+		sess.CreatedAt = sess.CreatedAt.UTC()
+	}
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = sess.CreatedAt
+	} else {
+		sess.UpdatedAt = sess.UpdatedAt.UTC()
+	}
+	sess.RunCount = 0
+
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (id, title, workdir, model, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		sess.ID,
+		sess.Title,
+		sess.WorkDir,
+		sess.Model,
+		formatTime(sess.CreatedAt),
+		formatTime(sess.UpdatedAt),
+	)
+	if err != nil {
+		if isUniqueConstraintError(err) {
+			return store.Session{}, fmt.Errorf("%w: %s", store.ErrSessionExists, sess.ID)
+		}
+		return store.Session{}, fmt.Errorf("sqlite: create session: %w", err)
+	}
+	return sess, nil
+}
+
+// GetSession retrieves a session by ID, including its RunCount.
+func (s *Store) GetSession(ctx context.Context, id string) (store.Session, error) {
+	var (
+		sess      store.Session
+		createdAt string
+		updatedAt string
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT s.id, s.title, s.workdir, s.model, s.created_at, s.updated_at,
+		        (SELECT COUNT(*) FROM runs r WHERE r.session_id = s.id)
+		 FROM sessions s
+		 WHERE s.id = ?`,
+		id,
+	).Scan(&sess.ID, &sess.Title, &sess.WorkDir, &sess.Model, &createdAt, &updatedAt, &sess.RunCount)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.Session{}, fmt.Errorf("%w: %s", store.ErrSessionNotFound, id)
+		}
+		return store.Session{}, fmt.Errorf("sqlite: get session: %w", err)
+	}
+
+	sess.CreatedAt, err = parseTime(createdAt)
+	if err != nil {
+		return store.Session{}, fmt.Errorf("sqlite: parse session created_at: %w", err)
+	}
+	sess.UpdatedAt, err = parseTime(updatedAt)
+	if err != nil {
+		return store.Session{}, fmt.Errorf("sqlite: parse session updated_at: %w", err)
+	}
+	return sess, nil
+}
+
+// ListSessions returns sessions ordered by updated_at DESC, filtered and paginated by opts.
+func (s *Store) ListSessions(ctx context.Context, opts store.ListOptions) ([]store.Session, error) {
+	var (
+		query strings.Builder
+		args  []any
+	)
+	query.WriteString(
+		`SELECT s.id, s.title, s.workdir, s.model, s.created_at, s.updated_at,
+		        (SELECT COUNT(*) FROM runs r WHERE r.session_id = s.id)
+		 FROM sessions s`,
+	)
+	if opts.WorkDir != "" {
+		query.WriteString(" WHERE s.workdir = ?")
+		args = append(args, opts.WorkDir)
+	}
+	query.WriteString(" ORDER BY s.updated_at DESC, s.id ASC")
+	if opts.Limit > 0 {
+		query.WriteString(" LIMIT ?")
+		args = append(args, opts.Limit)
+		if opts.Offset > 0 {
+			query.WriteString(" OFFSET ?")
+			args = append(args, opts.Offset)
+		}
+	} else if opts.Offset > 0 {
+		query.WriteString(" LIMIT -1 OFFSET ?")
+		args = append(args, opts.Offset)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	sessions := make([]store.Session, 0)
+	for rows.Next() {
+		var (
+			sess      store.Session
+			createdAt string
+			updatedAt string
+		)
+		if err := rows.Scan(&sess.ID, &sess.Title, &sess.WorkDir, &sess.Model, &createdAt, &updatedAt, &sess.RunCount); err != nil {
+			return nil, fmt.Errorf("sqlite: scan session: %w", err)
+		}
+		sess.CreatedAt, err = parseTime(createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: parse session created_at: %w", err)
+		}
+		sess.UpdatedAt, err = parseTime(updatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: parse session updated_at: %w", err)
+		}
+		sessions = append(sessions, sess)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate sessions: %w", err)
+	}
+	return sessions, nil
+}
+
+// DeleteSession deletes a session and cascades to its runs, messages, and events.
+func (s *Store) DeleteSession(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: delete session: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sqlite: delete session rows affected: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %s", store.ErrSessionNotFound, id)
+	}
+	return nil
+}
+
+// LoadHistory returns the active conversation history for a session, walking
+// the parent_id chain from the active tail and applying crash-safe rollback if
+// the latest message is an unanswered assistant tool call.
+func (s *Store) LoadHistory(ctx context.Context, sessionID string) ([]provider.Message, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+
+	active, _, err := loadActiveMessages(ctx, s.db, sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	msgs := make([]provider.Message, 0, len(active))
+	for _, tm := range active {
+		msg, err := decodeMessage(tm.role, tm.partsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: decode message %d: %w", tm.id, err)
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, nil
+}
+
+// BeginRun opens a RunWriter for recording a single Runner.Run execution.
+func (s *Store) BeginRun(ctx context.Context, sessionID string, run store.Run, initialMessages []provider.Message) (store.RunWriter, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(run.ID) == "" {
+		id, err := generateID()
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: generate run id: %w", err)
+		}
+		run.ID = id
+	}
+	run.SessionID = sessionID
+	if run.StartedAt.IsZero() {
+		run.StartedAt = time.Now().UTC()
+	} else {
+		run.StartedAt = run.StartedAt.UTC()
+	}
+
+	toolsJSON, err := encodeTools(run.Tools)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: encode run tools: %w", err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: begin run tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var tempVal any
+	if run.Temperature != nil {
+		tempVal = *run.Temperature
+	}
+	var finishedVal any
+	if run.FinishedAt != nil {
+		finishedVal = formatTime(run.FinishedAt.UTC())
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO runs (
+		    id, session_id, model, system_prompt, tools_json, temperature, max_tokens,
+		    stop_reason, error, steps, input_tokens, output_tokens, thought_tokens, total_tokens,
+		    started_at, finished_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID,
+		run.SessionID,
+		run.Model,
+		run.SystemPrompt,
+		toolsJSON,
+		tempVal,
+		run.MaxTokens,
+		string(run.StopReason),
+		run.Error,
+		run.Steps,
+		run.Usage.InputTokens,
+		run.Usage.OutputTokens,
+		run.Usage.ThoughtTokens,
+		run.Usage.TotalTokens,
+		formatTime(run.StartedAt),
+		finishedVal,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: insert run: %w", err)
+	}
+
+	// Load active message chain (walking parent_id from the active tail) and max seq.
+	tracked, lastSeq, err := loadActiveMessages(ctx, tx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	var parentID sql.NullInt64
+	if len(tracked) > 0 {
+		parentID = sql.NullInt64{Int64: tracked[len(tracked)-1].id, Valid: true}
+	}
+
+	nowStr := formatTime(run.StartedAt)
+	for _, msg := range initialMessages {
+		partsJSON, err := encodeParts(msg.Parts)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: encode initial message: %w", err)
+		}
+		lastSeq++
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO messages (session_id, run_id, parent_id, seq, role, parts_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			sessionID,
+			run.ID,
+			parentID,
+			lastSeq,
+			string(msg.Role),
+			partsJSON,
+			nowStr,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: insert initial message: %w", err)
+		}
+		msgID, err := res.LastInsertId()
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: initial message last insert id: %w", err)
+		}
+		parentID = sql.NullInt64{Int64: msgID, Valid: true}
+		tracked = append(tracked, trackedMessage{
+			id:        msgID,
+			role:      msg.Role,
+			partsJSON: partsJSON,
+		})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite: commit begin run: %w", err)
+	}
+
+	return &runWriter{
+		store:      s,
+		sessionID:  sessionID,
+		run:        run,
+		lastMsgSeq: lastSeq,
+		lastMsgID:  parentID,
+		tracked:    tracked,
+	}, nil
+}
+
+// ListRuns returns all runs for a session ordered by started_at ASC.
+func (s *Store) ListRuns(ctx context.Context, sessionID string) ([]store.Run, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, session_id, model, system_prompt, tools_json, temperature, max_tokens,
+		        stop_reason, error, steps, input_tokens, output_tokens, thought_tokens, total_tokens,
+		        started_at, finished_at
+		 FROM runs
+		 WHERE session_id = ?
+		 ORDER BY started_at ASC, id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list runs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	runs := make([]store.Run, 0)
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		runs = append(runs, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate runs: %w", err)
+	}
+	return runs, nil
+}
+
+// ListEvents returns event records for a session (or a specific run if runID != ""),
+// losslessly reconstructing provider.Request and provider.Response from normalized tables.
+func (s *Store) ListEvents(ctx context.Context, sessionID string, runID string) ([]store.EventRecord, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return nil, err
+	}
+
+	runsByID := make(map[string]store.Run)
+	if runID != "" {
+		r, err := s.getRun(ctx, sessionID, runID)
+		if err != nil {
+			return nil, err
+		}
+		runsByID[r.ID] = r
+	} else {
+		runs, err := s.ListRuns(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range runs {
+			runsByID[r.ID] = r
+		}
+	}
+
+	type rawMessage struct {
+		role      provider.Role
+		partsJSON string
+	}
+	msgsByID := make(map[int64]rawMessage)
+	msgRows, err := s.db.QueryContext(ctx,
+		`SELECT id, role, parts_json FROM messages WHERE session_id = ?`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: load messages for events: %w", err)
+	}
+	for msgRows.Next() {
+		var (
+			id        int64
+			role      string
+			partsJSON string
+		)
+		if err := msgRows.Scan(&id, &role, &partsJSON); err != nil {
+			_ = msgRows.Close()
+			return nil, fmt.Errorf("sqlite: scan message for events: %w", err)
+		}
+		msgsByID[id] = rawMessage{role: provider.Role(role), partsJSON: partsJSON}
+	}
+	if err := msgRows.Err(); err != nil {
+		_ = msgRows.Close()
+		return nil, fmt.Errorf("sqlite: iterate messages for events: %w", err)
+	}
+	_ = msgRows.Close()
+
+	var (
+		evRows *sql.Rows
+	)
+	if runID != "" {
+		evRows, err = s.db.QueryContext(ctx,
+			`SELECT session_id, run_id, seq, step, type, timestamp, payload_json
+			 FROM events
+			 WHERE session_id = ? AND run_id = ?
+			 ORDER BY seq ASC`,
+			sessionID, runID,
+		)
+	} else {
+		evRows, err = s.db.QueryContext(ctx,
+			`SELECT session_id, run_id, seq, step, type, timestamp, payload_json
+			 FROM events
+			 WHERE session_id = ?
+			 ORDER BY id ASC`,
+			sessionID,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: query events: %w", err)
+	}
+	defer func() { _ = evRows.Close() }()
+
+	records := make([]store.EventRecord, 0)
+	for evRows.Next() {
+		var (
+			rec         store.EventRecord
+			evType      string
+			tsStr       string
+			payloadJSON string
+		)
+		if err := evRows.Scan(&rec.SessionID, &rec.RunID, &rec.Seq, &rec.Step, &evType, &tsStr, &payloadJSON); err != nil {
+			return nil, fmt.Errorf("sqlite: scan event: %w", err)
+		}
+		rec.Type = loop.EventType(evType)
+		rec.Timestamp, err = parseTime(tsStr)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: parse event timestamp: %w", err)
+		}
+
+		switch rec.Type {
+		case loop.EventModelRequest:
+			var p modelRequestPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+				return nil, fmt.Errorf("sqlite: decode model_request payload: %w", err)
+			}
+			run := runsByID[rec.RunID]
+			req := &provider.Request{
+				Model:        p.Model,
+				SystemPrompt: run.SystemPrompt,
+				MaxTokens:    int32(run.MaxTokens),
+			}
+			if run.Temperature != nil {
+				t := float32(*run.Temperature)
+				req.Temperature = &t
+			}
+			if len(run.Tools) > 0 {
+				toolsJSON, err := encodeTools(run.Tools)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: clone tools: %w", err)
+				}
+				tools, err := decodeTools(toolsJSON)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: clone tools: %w", err)
+				}
+				req.Tools = tools
+			}
+			if len(p.MessageIDs) > 0 {
+				req.Messages = make([]provider.Message, 0, len(p.MessageIDs))
+				for _, mid := range p.MessageIDs {
+					raw, ok := msgsByID[mid]
+					if !ok {
+						return nil, fmt.Errorf("sqlite: missing message id %d for event seq %d", mid, rec.Seq)
+					}
+					msg, err := decodeMessage(raw.role, raw.partsJSON)
+					if err != nil {
+						return nil, fmt.Errorf("sqlite: decode message %d: %w", mid, err)
+					}
+					req.Messages = append(req.Messages, msg)
+				}
+			}
+			rec.Request = req
+
+		case loop.EventModelResponse:
+			var p modelResponsePayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+				return nil, fmt.Errorf("sqlite: decode model_response payload: %w", err)
+			}
+			raw, ok := msgsByID[p.MessageID]
+			if !ok {
+				return nil, fmt.Errorf("sqlite: missing response message id %d for event seq %d", p.MessageID, rec.Seq)
+			}
+			msg, err := decodeMessage(raw.role, raw.partsJSON)
+			if err != nil {
+				return nil, fmt.Errorf("sqlite: decode response message %d: %w", p.MessageID, err)
+			}
+			rec.Response = &provider.Response{
+				Message:    msg,
+				StopReason: p.StopReason,
+				Usage:      p.Usage,
+				Model:      p.Model,
+			}
+
+		case loop.EventToolCallStart:
+			var p toolCallStartPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+				return nil, fmt.Errorf("sqlite: decode tool_call_start payload: %w", err)
+			}
+			rec.ToolCall = p.ToolCall
+
+		case loop.EventToolCallResult:
+			var p toolCallResultPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+				return nil, fmt.Errorf("sqlite: decode tool_call_result payload: %w", err)
+			}
+			rec.ToolResult = p.ToolResult
+
+		case loop.EventRunCompleted:
+			var p runCompletedPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+				return nil, fmt.Errorf("sqlite: decode run_completed payload: %w", err)
+			}
+			rec.StopReason = p.StopReason
+			rec.Error = p.Error
+		}
+
+		records = append(records, rec)
+	}
+	if err := evRows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate events: %w", err)
+	}
+	return records, nil
+}
+
+func (s *Store) ensureSessionExists(ctx context.Context, sessionID string) error {
+	var exists int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", store.ErrSessionNotFound, sessionID)
+		}
+		return fmt.Errorf("sqlite: check session exists: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) getRun(ctx context.Context, sessionID, runID string) (store.Run, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, session_id, model, system_prompt, tools_json, temperature, max_tokens,
+		        stop_reason, error, steps, input_tokens, output_tokens, thought_tokens, total_tokens,
+		        started_at, finished_at
+		 FROM runs
+		 WHERE session_id = ? AND id = ?`,
+		sessionID, runID,
+	)
+	r, err := scanRun(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.Run{}, fmt.Errorf("%w: %s", store.ErrRunNotFound, runID)
+		}
+		return store.Run{}, err
+	}
+	return r, nil
+}
+
+// --- RunWriter ---
+
+type trackedMessage struct {
+	id        int64
+	role      provider.Role
+	partsJSON string
+}
+
+type pendingToolBatch struct {
+	expected []provider.ToolCall
+	results  []*provider.ToolResult
+	received int
+}
+
+type runWriter struct {
+	mu              sync.Mutex
+	store           *Store
+	sessionID       string
+	run             store.Run
+	runMetaCaptured bool
+	lastMsgSeq      int
+	lastMsgID       sql.NullInt64
+	tracked         []trackedMessage
+	pendingTools    *pendingToolBatch
+	eventSeq        int
+	err             error
+	finished        bool
+}
+
+func (w *runWriter) RunID() string {
+	return w.run.ID
+}
+
+func (w *runWriter) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
+
+func (w *runWriter) Record(ev loop.Event) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.err != nil {
+		return
+	}
+	if w.finished {
+		w.err = errors.New("sqlite: run writer already finished")
+		return
+	}
+
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+
+	if err := w.recordLocked(ev, ts); err != nil {
+		w.err = err
+	}
+}
+
+func (w *runWriter) recordLocked(ev loop.Event, ts time.Time) error {
+	ctx := context.Background()
+	payloadJSON := "{}"
+
+	switch ev.Type {
+	case loop.EventModelRequest:
+		var reqPayload modelRequestPayload
+		if ev.Request != nil {
+			reqPayload.Model = ev.Request.Model
+			if err := w.captureRunMetaLocked(ctx, ev.Request); err != nil {
+				return err
+			}
+			msgIDs, err := w.resolveRequestMessageIDsLocked(ctx, ev.Request.Messages, ts)
+			if err != nil {
+				return err
+			}
+			reqPayload.MessageIDs = msgIDs
+		}
+		b, err := json.Marshal(reqPayload)
+		if err != nil {
+			return fmt.Errorf("sqlite: marshal model_request payload: %w", err)
+		}
+		payloadJSON = string(b)
+
+	case loop.EventModelResponse:
+		var respPayload modelResponsePayload
+		if ev.Response != nil {
+			msgID, err := w.appendMessageLocked(ctx, ev.Response.Message, ts)
+			if err != nil {
+				return err
+			}
+			respPayload = modelResponsePayload{
+				MessageID:  msgID,
+				StopReason: ev.Response.StopReason,
+				Usage:      ev.Response.Usage,
+				Model:      ev.Response.Model,
+			}
+			if w.run.Model == "" && ev.Response.Model != "" {
+				w.run.Model = ev.Response.Model
+				if _, err := w.store.db.ExecContext(ctx, `UPDATE runs SET model = ? WHERE id = ?`, w.run.Model, w.run.ID); err != nil {
+					return fmt.Errorf("sqlite: update run model: %w", err)
+				}
+			}
+			if calls := ev.Response.Message.ToolCalls(); len(calls) > 0 {
+				w.pendingTools = &pendingToolBatch{
+					expected: calls,
+					results:  make([]*provider.ToolResult, len(calls)),
+				}
+			} else {
+				w.pendingTools = nil
+			}
+		}
+		b, err := json.Marshal(respPayload)
+		if err != nil {
+			return fmt.Errorf("sqlite: marshal model_response payload: %w", err)
+		}
+		payloadJSON = string(b)
+
+	case loop.EventToolCallStart:
+		b, err := json.Marshal(toolCallStartPayload{ToolCall: ev.ToolCall})
+		if err != nil {
+			return fmt.Errorf("sqlite: marshal tool_call_start payload: %w", err)
+		}
+		payloadJSON = string(b)
+
+	case loop.EventToolCallResult:
+		b, err := json.Marshal(toolCallResultPayload{ToolResult: ev.ToolResult})
+		if err != nil {
+			return fmt.Errorf("sqlite: marshal tool_call_result payload: %w", err)
+		}
+		payloadJSON = string(b)
+
+	case loop.EventRunCompleted:
+		var errStr string
+		if ev.Err != nil {
+			errStr = ev.Err.Error()
+		}
+		b, err := json.Marshal(runCompletedPayload{
+			StopReason: ev.StopReason,
+			Error:      errStr,
+		})
+		if err != nil {
+			return fmt.Errorf("sqlite: marshal run_completed payload: %w", err)
+		}
+		payloadJSON = string(b)
+	}
+
+	w.eventSeq++
+	_, err := w.store.db.ExecContext(ctx,
+		`INSERT INTO events (session_id, run_id, seq, step, type, timestamp, payload_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		w.sessionID,
+		w.run.ID,
+		w.eventSeq,
+		ev.Step,
+		string(ev.Type),
+		formatTime(ts),
+		payloadJSON,
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite: insert event %s: %w", ev.Type, err)
+	}
+
+	if ev.Type == loop.EventToolCallResult && ev.ToolResult != nil && w.pendingTools != nil {
+		if err := w.recordToolResultLocked(ctx, *ev.ToolResult, ts); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (w *runWriter) captureRunMetaLocked(ctx context.Context, req *provider.Request) error {
+	if w.runMetaCaptured {
+		return nil
+	}
+	w.runMetaCaptured = true
+
+	changed := false
+	if w.run.Model == "" && req.Model != "" {
+		w.run.Model = req.Model
+		changed = true
+	}
+	if w.run.SystemPrompt == "" && req.SystemPrompt != "" {
+		w.run.SystemPrompt = req.SystemPrompt
+		changed = true
+	}
+	if len(w.run.Tools) == 0 && len(req.Tools) > 0 {
+		w.run.Tools = req.Tools
+		changed = true
+	}
+	if w.run.Temperature == nil && req.Temperature != nil {
+		t := float64(*req.Temperature)
+		w.run.Temperature = &t
+		changed = true
+	}
+	if w.run.MaxTokens == 0 && req.MaxTokens != 0 {
+		w.run.MaxTokens = int(req.MaxTokens)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+
+	toolsJSON, err := encodeTools(w.run.Tools)
+	if err != nil {
+		return fmt.Errorf("sqlite: encode run tools: %w", err)
+	}
+	var tempVal any
+	if w.run.Temperature != nil {
+		tempVal = *w.run.Temperature
+	}
+
+	_, err = w.store.db.ExecContext(ctx,
+		`UPDATE runs
+		 SET model = ?, system_prompt = ?, tools_json = ?, temperature = ?, max_tokens = ?
+		 WHERE id = ?`,
+		w.run.Model,
+		w.run.SystemPrompt,
+		toolsJSON,
+		tempVal,
+		w.run.MaxTokens,
+		w.run.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("sqlite: update run metadata: %w", err)
+	}
+	return nil
+}
+
+func (w *runWriter) resolveRequestMessageIDsLocked(ctx context.Context, msgs []provider.Message, ts time.Time) ([]int64, error) {
+	ids := make([]int64, len(msgs))
+	for i, msg := range msgs {
+		partsJSON, err := encodeParts(msg.Parts)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: encode request message %d: %w", i, err)
+		}
+		if i < len(w.tracked) && w.tracked[i].role == msg.Role && w.tracked[i].partsJSON == partsJSON {
+			ids[i] = w.tracked[i].id
+			continue
+		}
+		// Fallback: persist any message not already tracked.
+		id, err := w.appendMessageEncodedLocked(ctx, msg.Role, partsJSON, ts)
+		if err != nil {
+			return nil, err
+		}
+		ids[i] = id
+	}
+	return ids, nil
+}
+
+func (w *runWriter) recordToolResultLocked(ctx context.Context, res provider.ToolResult, ts time.Time) error {
+	batch := w.pendingTools
+	slot := -1
+	if res.CallID != "" {
+		for i, call := range batch.expected {
+			if batch.results[i] == nil && call.ID == res.CallID {
+				slot = i
+				break
+			}
+		}
+	}
+	if slot == -1 {
+		for i, call := range batch.expected {
+			if batch.results[i] == nil && call.Name == res.Name {
+				slot = i
+				break
+			}
+		}
+	}
+	if slot == -1 {
+		for i := range batch.results {
+			if batch.results[i] == nil {
+				slot = i
+				break
+			}
+		}
+	}
+	if slot == -1 {
+		return nil
+	}
+
+	resCopy := res
+	batch.results[slot] = &resCopy
+	batch.received++
+
+	if batch.received == len(batch.expected) {
+		ordered := make([]provider.ToolResult, len(batch.results))
+		for i, r := range batch.results {
+			ordered[i] = *r
+		}
+		toolMsg := provider.NewToolResultMessage(ordered...)
+		if _, err := w.appendMessageLocked(ctx, toolMsg, ts); err != nil {
+			return err
+		}
+		w.pendingTools = nil
+	}
+	return nil
+}
+
+func (w *runWriter) appendMessageLocked(ctx context.Context, msg provider.Message, ts time.Time) (int64, error) {
+	partsJSON, err := encodeParts(msg.Parts)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: encode message parts: %w", err)
+	}
+	return w.appendMessageEncodedLocked(ctx, msg.Role, partsJSON, ts)
+}
+
+func (w *runWriter) appendMessageEncodedLocked(ctx context.Context, role provider.Role, partsJSON string, ts time.Time) (int64, error) {
+	w.lastMsgSeq++
+	res, err := w.store.db.ExecContext(ctx,
+		`INSERT INTO messages (session_id, run_id, parent_id, seq, role, parts_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		w.sessionID,
+		w.run.ID,
+		w.lastMsgID,
+		w.lastMsgSeq,
+		string(role),
+		partsJSON,
+		formatTime(ts),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: insert message: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: message last insert id: %w", err)
+	}
+	w.lastMsgID = sql.NullInt64{Int64: id, Valid: true}
+	w.tracked = append(w.tracked, trackedMessage{
+		id:        id,
+		role:      role,
+		partsJSON: partsJSON,
+	})
+	return id, nil
+}
+
+func (w *runWriter) Finish(ctx context.Context, res loop.Result, runErr error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.finished {
+		return w.err
+	}
+	w.finished = true
+
+	finishedAt := formatTime(time.Now().UTC())
+	var errStr string
+	if runErr != nil {
+		errStr = runErr.Error()
+	}
+
+	tx, err := w.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		if w.err != nil {
+			return w.err
+		}
+		return fmt.Errorf("sqlite: begin finish tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx,
+		`UPDATE runs
+		 SET stop_reason = ?, error = ?, steps = ?,
+		     input_tokens = ?, output_tokens = ?, thought_tokens = ?, total_tokens = ?,
+		     finished_at = ?
+		 WHERE id = ?`,
+		string(res.StopReason),
+		errStr,
+		res.Steps,
+		res.Usage.InputTokens,
+		res.Usage.OutputTokens,
+		res.Usage.ThoughtTokens,
+		res.Usage.TotalTokens,
+		finishedAt,
+		w.run.ID,
+	)
+	if err != nil {
+		if w.err != nil {
+			return w.err
+		}
+		return fmt.Errorf("sqlite: update run on finish: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`UPDATE sessions SET updated_at = ? WHERE id = ?`,
+		finishedAt,
+		w.sessionID,
+	)
+	if err != nil {
+		if w.err != nil {
+			return w.err
+		}
+		return fmt.Errorf("sqlite: update session updated_at: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		if w.err != nil {
+			return w.err
+		}
+		return fmt.Errorf("sqlite: commit finish tx: %w", err)
+	}
+
+	return w.err
+}
+
+// --- JSON payload types & helpers ---
+
+type modelRequestPayload struct {
+	Model      string  `json:"model,omitempty"`
+	MessageIDs []int64 `json:"message_ids"`
+}
+
+type modelResponsePayload struct {
+	MessageID  int64               `json:"message_id"`
+	StopReason provider.StopReason `json:"stop_reason"`
+	Usage      provider.Usage      `json:"usage"`
+	Model      string              `json:"model,omitempty"`
+}
+
+type toolCallStartPayload struct {
+	ToolCall *provider.ToolCall `json:"tool_call,omitempty"`
+}
+
+type toolCallResultPayload struct {
+	ToolResult *provider.ToolResult `json:"tool_result,omitempty"`
+}
+
+type runCompletedPayload struct {
+	StopReason loop.StopReason `json:"stop_reason,omitempty"`
+	Error      string          `json:"error,omitempty"`
+}
+
+type rowQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func loadActiveMessages(ctx context.Context, q rowQuerier, sessionID string) ([]trackedMessage, int, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, parent_id, seq, role, parts_json FROM messages WHERE session_id = ? ORDER BY seq ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("sqlite: load messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type msgRow struct {
+		id        int64
+		parentID  sql.NullInt64
+		seq       int
+		role      provider.Role
+		partsJSON string
+	}
+
+	byID := make(map[int64]msgRow)
+	var (
+		tail    msgRow
+		hasTail bool
+		maxSeq  int
+	)
+	for rows.Next() {
+		var (
+			r    msgRow
+			role string
+		)
+		if err := rows.Scan(&r.id, &r.parentID, &r.seq, &role, &r.partsJSON); err != nil {
+			return nil, 0, fmt.Errorf("sqlite: scan message: %w", err)
+		}
+		r.role = provider.Role(role)
+		if r.seq > maxSeq {
+			maxSeq = r.seq
+		}
+		byID[r.id] = r
+		tail = r
+		hasTail = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("sqlite: iterate messages: %w", err)
+	}
+	if !hasTail {
+		return nil, 0, nil
+	}
+
+	curID := tail.id
+	if tail.role == provider.RoleAssistant {
+		msg, err := decodeMessage(tail.role, tail.partsJSON)
+		if err != nil {
+			return nil, 0, fmt.Errorf("sqlite: decode tail message %d: %w", tail.id, err)
+		}
+		if len(msg.ToolCalls()) > 0 {
+			if !tail.parentID.Valid {
+				return nil, maxSeq, nil
+			}
+			curID = tail.parentID.Int64
+		}
+	}
+
+	chain := make([]trackedMessage, 0, len(byID))
+	visited := make(map[int64]bool, len(byID))
+	for {
+		if visited[curID] {
+			return nil, 0, fmt.Errorf("sqlite: message parent cycle detected at id %d", curID)
+		}
+		visited[curID] = true
+		row, ok := byID[curID]
+		if !ok {
+			break
+		}
+		chain = append(chain, trackedMessage{
+			id:        row.id,
+			role:      row.role,
+			partsJSON: row.partsJSON,
+		})
+		if !row.parentID.Valid {
+			break
+		}
+		curID = row.parentID.Int64
+	}
+	slices.Reverse(chain)
+	return chain, maxSeq, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRun(sc rowScanner) (store.Run, error) {
+	var (
+		r          store.Run
+		toolsJSON  string
+		temp       sql.NullFloat64
+		stopReason string
+		startedAt  string
+		finishedAt sql.NullString
+	)
+	err := sc.Scan(
+		&r.ID,
+		&r.SessionID,
+		&r.Model,
+		&r.SystemPrompt,
+		&toolsJSON,
+		&temp,
+		&r.MaxTokens,
+		&stopReason,
+		&r.Error,
+		&r.Steps,
+		&r.Usage.InputTokens,
+		&r.Usage.OutputTokens,
+		&r.Usage.ThoughtTokens,
+		&r.Usage.TotalTokens,
+		&startedAt,
+		&finishedAt,
+	)
+	if err != nil {
+		return store.Run{}, err
+	}
+	r.StopReason = loop.StopReason(stopReason)
+	if temp.Valid {
+		t := temp.Float64
+		r.Temperature = &t
+	}
+	r.Tools, err = decodeTools(toolsJSON)
+	if err != nil {
+		return store.Run{}, fmt.Errorf("sqlite: decode run tools: %w", err)
+	}
+	r.StartedAt, err = parseTime(startedAt)
+	if err != nil {
+		return store.Run{}, fmt.Errorf("sqlite: parse run started_at: %w", err)
+	}
+	if finishedAt.Valid && finishedAt.String != "" {
+		ft, err := parseTime(finishedAt.String)
+		if err != nil {
+			return store.Run{}, fmt.Errorf("sqlite: parse run finished_at: %w", err)
+		}
+		r.FinishedAt = &ft
+	}
+	return r, nil
+}
+
+func encodeParts(parts []provider.Part) (string, error) {
+	if parts == nil {
+		parts = []provider.Part{}
+	}
+	b, err := json.Marshal(parts)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func decodeMessage(role provider.Role, partsJSON string) (provider.Message, error) {
+	var parts []provider.Part
+	if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+		return provider.Message{}, err
+	}
+	return provider.Message{
+		Role:  role,
+		Parts: parts,
+	}, nil
+}
+
+func encodeTools(tools []provider.ToolDefinition) (string, error) {
+	if len(tools) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(tools)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func decodeTools(toolsJSON string) ([]provider.ToolDefinition, error) {
+	if strings.TrimSpace(toolsJSON) == "" || strings.TrimSpace(toolsJSON) == "[]" {
+		return nil, nil
+	}
+	var tools []provider.ToolDefinition
+	if err := json.Unmarshal([]byte(toolsJSON), &tools); err != nil {
+		return nil, err
+	}
+	if len(tools) == 0 {
+		return nil, nil
+	}
+	return tools, nil
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(s string) (time.Time, error) {
+	return time.Parse(time.RFC3339Nano, s)
+}
+
+func generateID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
