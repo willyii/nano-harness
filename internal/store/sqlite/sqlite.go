@@ -172,6 +172,40 @@ func (s *Store) ListSessions(ctx context.Context, opts store.ListOptions) ([]sto
 	return sessions, nil
 }
 
+// UpdateSession updates non-nil fields in patch, refreshes updated_at, and
+// returns the updated Session (including RunCount). Returns
+// store.ErrSessionNotFound if id does not exist.
+func (s *Store) UpdateSession(ctx context.Context, id string, patch store.SessionPatch) (store.Session, error) {
+	setClauses := []string{"updated_at = ?"}
+	args := []any{formatTime(time.Now().UTC())}
+
+	if patch.Title != nil {
+		setClauses = append(setClauses, "title = ?")
+		args = append(args, *patch.Title)
+	}
+	if patch.Model != nil {
+		setClauses = append(setClauses, "model = ?")
+		args = append(args, *patch.Model)
+	}
+	args = append(args, id)
+
+	res, err := s.db.ExecContext(ctx,
+		fmt.Sprintf("UPDATE sessions SET %s WHERE id = ?", strings.Join(setClauses, ", ")),
+		args...,
+	)
+	if err != nil {
+		return store.Session{}, fmt.Errorf("sqlite: update session: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return store.Session{}, fmt.Errorf("sqlite: update session rows affected: %w", err)
+	}
+	if affected == 0 {
+		return store.Session{}, fmt.Errorf("%w: %s", store.ErrSessionNotFound, id)
+	}
+	return s.GetSession(ctx, id)
+}
+
 // DeleteSession deletes a session and cascades to its runs, messages, and events.
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
@@ -575,6 +609,16 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string) ([]store.Run, er
 		return nil, fmt.Errorf("sqlite: iterate runs: %w", err)
 	}
 	return runs, nil
+}
+
+// GetRun retrieves a single run belonging to sessionID.
+// Returns store.ErrSessionNotFound if sessionID does not exist, or
+// store.ErrRunNotFound if runID does not belong to sessionID.
+func (s *Store) GetRun(ctx context.Context, sessionID, runID string) (store.Run, error) {
+	if err := s.ensureSessionExists(ctx, sessionID); err != nil {
+		return store.Run{}, err
+	}
+	return s.getRun(ctx, sessionID, runID)
 }
 
 // ListEvents returns event records for a session (or a specific run if runID != ""),

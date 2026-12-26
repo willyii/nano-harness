@@ -102,11 +102,17 @@ type ListOptions struct {
 	WorkDir string
 }
 
+type SessionPatch struct {
+	Title *string
+	Model *string
+}
+
 type Store interface {
 	io.Closer
 	CreateSession(ctx context.Context, s Session) (Session, error)
 	GetSession(ctx context.Context, id string) (Session, error)
 	ListSessions(ctx context.Context, opts ListOptions) ([]Session, error)
+	UpdateSession(ctx context.Context, id string, patch SessionPatch) (Session, error)
 	DeleteSession(ctx context.Context, id string) error
 
 	// LoadHistory returns the active conversation history for a session, applying
@@ -131,6 +137,7 @@ type Store interface {
 	BeginRun(ctx context.Context, sessionID string, run Run, initialMessages []provider.Message) (RunWriter, error)
 
 	ListRuns(ctx context.Context, sessionID string) ([]Run, error)
+	GetRun(ctx context.Context, sessionID, runID string) (Run, error)
 	ListEvents(ctx context.Context, sessionID string, runID string) ([]EventRecord, error)
 }
 

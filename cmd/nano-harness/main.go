@@ -20,7 +20,7 @@ import (
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
 	"github.com/WillYii/nano-harness/internal/provider/gemini"
-	"github.com/WillYii/nano-harness/internal/store"
+	"github.com/WillYii/nano-harness/internal/service"
 	"github.com/WillYii/nano-harness/internal/store/sqlite"
 	"github.com/WillYii/nano-harness/internal/tool"
 	"github.com/WillYii/nano-harness/internal/trace"
@@ -65,6 +65,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFactory) int {
+	return runWithContext(nil, args, stdout, stderr, factory)
+}
+
+func runWithContext(sigCtx context.Context, args []string, stdout, stderr io.Writer, factory providerFactory) int {
 	if len(args) > 0 && args[0] == "sessions" {
 		return runSessions(args[1:], stdout, stderr, factory)
 	}
@@ -179,22 +183,44 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		return 0
 	}
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if sigCtx == nil {
+		var stop context.CancelFunc
+		sigCtx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
+
+	if mode == sessionModeSQLite {
+		return runSQLiteSession(sigCtx, sqliteRunParams{
+			cfg:           cfg,
+			envFile:       *envFile,
+			dbPath:        effectiveDBPath,
+			dbFlag:        strings.TrimSpace(*dbPath),
+			sessionID:     sessionID,
+			prompt:        *prompt,
+			modelOverride: strings.TrimSpace(*modelOverride),
+			maxSteps:      *maxSteps,
+			noTools:       *noTools,
+			noAutoCompact: *noAutoCompact,
+			contextLimit:  effectiveContextLimit,
+			showThoughts:  *showThoughts,
+			verbose:       *verbose,
+			tracePath:     trPath,
+			factory:       factory,
+			stdout:        stdout,
+			stderr:        stderr,
+		})
+	}
 
 	ctx, cancel := context.WithTimeout(sigCtx, runTimeout)
 	defer cancel()
 
 	var (
-		history            []provider.Message
-		hasRawHistory      bool
-		lastRawRole        provider.Role
-		sessionStore       store.Store
-		isNewSQLiteSession bool
+		history       []provider.Message
+		hasRawHistory bool
+		lastRawRole   provider.Role
 	)
 
-	switch mode {
-	case sessionModeLegacyJSONL:
+	if mode == sessionModeLegacyJSONL {
 		loaded, err := trace.LoadHistory(sessPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
@@ -205,45 +231,11 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 		if hasRawHistory {
 			lastRawRole = history[len(history)-1].Role
 		}
-
-	case sessionModeSQLite:
-		s, err := sqlite.Open(effectiveDBPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		sessionStore = s
-		defer func() { _ = sessionStore.Close() }()
-
-		_, err = sessionStore.GetSession(ctx, sessionID)
-		if err != nil {
-			if errors.Is(err, store.ErrSessionNotFound) {
-				if *prompt == "" {
-					fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
-					return 2
-				}
-				isNewSQLiteSession = true
-			} else {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-		} else {
-			activeCtx, err := sessionStore.LoadActiveContext(ctx, sessionID)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-			history = activeCtx.Messages
-			hasRawHistory = activeCtx.RawCount > 0
-			lastRawRole = activeCtx.LastRawRole
-		}
 	}
 
-	var initialMessages []provider.Message
 	if *prompt != "" {
 		userMsg := provider.NewTextMessage(provider.RoleUser, *prompt)
 		history = append(history, userMsg)
-		initialMessages = []provider.Message{userMsg}
 	} else {
 		if !hasRawHistory {
 			fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
@@ -287,67 +279,14 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 			return 1
 		}
 		traceWriter = tw
-		defer func() { _ = traceWriter.Close() }()
+		defer func() {
+			if traceWriter != nil {
+				_ = traceWriter.Close()
+			}
+		}()
 	}
 
-	var runWriter store.RunWriter
-	if mode == sessionModeSQLite {
-		if isNewSQLiteSession {
-			if _, err := sessionStore.CreateSession(ctx, store.Session{
-				ID:      sessionID,
-				WorkDir: cfg.WorkDir,
-				Model:   effectiveModel,
-			}); err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-		}
-		rw, err := sessionStore.BeginRun(ctx, sessionID, store.Run{
-			Model: effectiveModel,
-		}, initialMessages)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		runWriter = rw
-	}
-
-	onEvent := func(ev loop.Event) {
-		if runWriter != nil {
-			runWriter.Record(ev)
-		}
-		if traceWriter != nil {
-			traceWriter.Record(ev)
-		}
-		switch ev.Type {
-		case loop.EventModelResponse:
-			if *showThoughts && ev.Response != nil {
-				if thoughts := ev.Response.Message.Thoughts(); thoughts != "" {
-					fmt.Fprint(stderr, thoughts)
-					if !strings.HasSuffix(thoughts, "\n") {
-						fmt.Fprintln(stderr)
-					}
-				}
-			}
-		case loop.EventToolCallStart:
-			if *verbose && ev.ToolCall != nil {
-				fmt.Fprintf(stderr, "[step %d] tool_call %s %s\n", ev.Step, ev.ToolCall.Name, formatToolArgs(ev.ToolCall.Args))
-			}
-		case loop.EventToolCallResult:
-			if *verbose && ev.ToolResult != nil {
-				status := "ok"
-				if ev.ToolResult.IsError {
-					status = "error"
-				}
-				fmt.Fprintf(stderr, "[step %d] tool_result %s (%s)\n", ev.Step, ev.ToolResult.Name, status)
-			}
-		case loop.EventContextCompacted:
-			if *verbose && ev.Compaction != nil {
-				fmt.Fprintf(stderr, "[step %d] context_compacted strategy=%s tokens=%d->%d\n",
-					ev.Step, ev.Compaction.Strategy, ev.Compaction.TokensBefore, ev.Compaction.TokensAfter)
-			}
-		}
-	}
+	onEvent := makeCLIEventHandler(traceWriter, stderr, *showThoughts, *verbose)
 
 	var compactor loop.Compactor
 	if !*noAutoCompact && !(mode == sessionModeNone && *noTools) {
@@ -356,13 +295,6 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 			Model:        strings.TrimSpace(*modelOverride),
 			ContextLimit: effectiveContextLimit,
 			Threshold:    cfg.CompactThreshold,
-		}
-		if mode == sessionModeSQLite {
-			autoOpts.Store = sessionStore
-			autoOpts.SessionID = sessionID
-			if notifier, ok := runWriter.(compact.ActiveCompactionNotifier); ok {
-				autoOpts.RunWriter = notifier
-			}
 		}
 		if *verbose {
 			autoOpts.OnWarning = func(msg string) {
@@ -385,24 +317,12 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	res, runErr := runner.Run(ctx, history)
 
-	var storeErr error
-	if runWriter != nil {
-		storeErr = runWriter.Err()
-		finishCtx, finishCancel := context.WithTimeout(context.Background(), finishTimeout)
-		finishErr := runWriter.Finish(finishCtx, res, runErr)
-		finishCancel()
-		if finishErr != nil && storeErr == nil {
-			storeErr = finishErr
-		}
-		if storeErr != nil {
-			fmt.Fprintf(stderr, "error: store: %v\n", storeErr)
-		}
-	}
-
 	var traceErr error
 	if traceWriter != nil {
 		traceErr = traceWriter.Err()
-		if closeErr := traceWriter.Close(); closeErr != nil && traceErr == nil {
+		closeErr := traceWriter.Close()
+		traceWriter = nil
+		if closeErr != nil && traceErr == nil {
 			traceErr = closeErr
 		}
 		if traceErr != nil {
@@ -412,32 +332,227 @@ func runWithFactory(args []string, stdout, stderr io.Writer, factory providerFac
 
 	if runErr != nil {
 		fmt.Fprintf(stderr, "error: %v\n", runErr)
-		if errors.Is(runErr, loop.ErrMaxStepsReached) {
-			switch mode {
-			case sessionModeLegacyJSONL:
-				fmt.Fprintf(stderr, "hint: session saved to %s; resume with: nano-harness --session %s\n", sessPath, sessPath)
-			case sessionModeSQLite:
-				if dbOverride := strings.TrimSpace(*dbPath); dbOverride != "" {
-					fmt.Fprintf(stderr, "hint: session %q saved; resume with: nano-harness --db %s --session %s\n", sessionID, dbOverride, sessionID)
-				} else {
-					fmt.Fprintf(stderr, "hint: session %q saved; resume with: nano-harness --session %s\n", sessionID, sessionID)
-				}
+		if errors.Is(runErr, loop.ErrMaxStepsReached) && mode == sessionModeLegacyJSONL {
+			fmt.Fprintf(stderr, "hint: session saved to %s; resume with: nano-harness --session %s\n", sessPath, sessPath)
+		}
+		return 1
+	}
+	if traceErr != nil {
+		return 1
+	}
+
+	printFinalReply(stdout, res.FinalMessage.Text())
+	return 0
+}
+
+type sqliteRunParams struct {
+	cfg           config.Config
+	envFile       string
+	dbPath        string
+	dbFlag        string
+	sessionID     string
+	prompt        string
+	modelOverride string
+	maxSteps      int
+	noTools       bool
+	noAutoCompact bool
+	contextLimit  int
+	showThoughts  bool
+	verbose       bool
+	tracePath     string
+	factory       providerFactory
+	stdout        io.Writer
+	stderr        io.Writer
+}
+
+func runSQLiteSession(sigCtx context.Context, p sqliteRunParams) int {
+	sessionStore, err := sqlite.Open(p.dbPath)
+	if err != nil {
+		fmt.Fprintf(p.stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = sessionStore.Close() }()
+
+	var traceWriter *trace.Writer
+	if p.tracePath != "" {
+		tw, err := trace.OpenFile(p.tracePath, "")
+		if err != nil {
+			fmt.Fprintf(p.stderr, "error: %v\n", err)
+			return 1
+		}
+		traceWriter = tw
+		defer func() {
+			if traceWriter != nil {
+				_ = traceWriter.Close()
+			}
+		}()
+	}
+
+	svc, err := service.New(service.Options{
+		Store: sessionStore,
+		ProviderFactory: func(pctx context.Context) (provider.Provider, error) {
+			return p.factory(pctx, p.cfg)
+		},
+		DefaultModel:      p.cfg.DefaultModel,
+		DefaultWorkDir:    p.cfg.WorkDir,
+		AllowedWorkDirs:   nil,
+		ContextLimit:      p.contextLimit,
+		CompactThreshold:  p.cfg.CompactThreshold,
+		DefaultMaxSteps:   p.maxSteps,
+		DefaultRunTimeout: runTimeout,
+		FinishTimeout:     finishTimeout,
+	})
+	if err != nil {
+		fmt.Fprintf(p.stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), finishTimeout)
+		_ = svc.Shutdown(shutdownCtx)
+		shutdownCancel()
+	}()
+
+	var onWarning func(string)
+	if p.verbose {
+		onWarning = func(msg string) {
+			fmt.Fprintf(p.stderr, "warning: %s\n", msg)
+		}
+	}
+
+	startCtx, startCancel := context.WithTimeout(sigCtx, runTimeout)
+	handle, err := svc.StartRun(startCtx, p.sessionID, service.StartRunRequest{
+		Prompt:          p.prompt,
+		Model:           p.modelOverride,
+		MaxSteps:        p.maxSteps,
+		NoTools:         p.noTools,
+		NoAutoCompact:   p.noAutoCompact,
+		ContextLimit:    p.contextLimit,
+		Timeout:         runTimeout,
+		CreateIfMissing: true,
+		OnEvent:         makeCLIEventHandler(traceWriter, p.stderr, p.showThoughts, p.verbose),
+		OnWarning:       onWarning,
+	})
+	startCancel()
+	if err != nil {
+		return writeStartRunError(p.stderr, err, p.envFile)
+	}
+
+	outcome, waitErr := handle.Wait(sigCtx)
+	if waitErr != nil {
+		cancelCtx, cancelDone := context.WithTimeout(context.Background(), finishTimeout)
+		_, cancelErr := svc.CancelRun(cancelCtx, handle.SessionID, handle.RunID)
+		cancelDone()
+		if cancelErr != nil {
+			fmt.Fprintf(p.stderr, "error: %v\n", cancelErr)
+			return 1
+		}
+		outcome, waitErr = handle.Wait(context.Background())
+		if waitErr != nil {
+			fmt.Fprintf(p.stderr, "error: %v\n", waitErr)
+			return 1
+		}
+	}
+
+	if outcome.StoreErr != nil {
+		fmt.Fprintf(p.stderr, "error: store: %v\n", outcome.StoreErr)
+	}
+
+	var traceErr error
+	if traceWriter != nil {
+		traceErr = traceWriter.Err()
+		closeErr := traceWriter.Close()
+		traceWriter = nil
+		if closeErr != nil && traceErr == nil {
+			traceErr = closeErr
+		}
+		if traceErr != nil {
+			fmt.Fprintf(p.stderr, "error: trace: %v\n", traceErr)
+		}
+	}
+
+	if outcome.RunErr != nil {
+		fmt.Fprintf(p.stderr, "error: %v\n", outcome.RunErr)
+		if errors.Is(outcome.RunErr, loop.ErrMaxStepsReached) {
+			if p.dbFlag != "" {
+				fmt.Fprintf(p.stderr, "hint: session %q saved; resume with: nano-harness --db %s --session %s\n", p.sessionID, p.dbFlag, p.sessionID)
+			} else {
+				fmt.Fprintf(p.stderr, "hint: session %q saved; resume with: nano-harness --session %s\n", p.sessionID, p.sessionID)
 			}
 		}
 		return 1
 	}
-	if storeErr != nil || traceErr != nil {
+	if outcome.StoreErr != nil || traceErr != nil {
 		return 1
 	}
 
-	if text := res.FinalMessage.Text(); text != "" {
+	printFinalReply(p.stdout, outcome.Result.FinalMessage.Text())
+	return 0
+}
+
+func writeStartRunError(stderr io.Writer, err error, envFile string) int {
+	if errors.Is(err, provider.ErrMissingAPIKey) {
+		fmt.Fprintf(stderr, "error: %v (set GEMINI_API_KEY in environment or %s)\n", err, envFile)
+		return 1
+	}
+	if errors.Is(err, service.ErrInvalidInput) {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "prompt is required when starting a new session"):
+			fmt.Fprintf(stderr, "error: --prompt is required when starting a new session\n")
+		case strings.Contains(msg, "session already ended with an assistant reply"):
+			fmt.Fprintf(stderr, "error: session already ended with an assistant reply; pass --prompt to continue\n")
+		default:
+			fmt.Fprintf(stderr, "error: %v\n", err)
+		}
+		return 2
+	}
+	fmt.Fprintf(stderr, "error: %v\n", err)
+	return 1
+}
+
+func makeCLIEventHandler(traceWriter *trace.Writer, stderr io.Writer, showThoughts, verbose bool) loop.EventHandler {
+	return func(ev loop.Event) {
+		if traceWriter != nil {
+			traceWriter.Record(ev)
+		}
+		switch ev.Type {
+		case loop.EventModelResponse:
+			if showThoughts && ev.Response != nil {
+				if thoughts := ev.Response.Message.Thoughts(); thoughts != "" {
+					fmt.Fprint(stderr, thoughts)
+					if !strings.HasSuffix(thoughts, "\n") {
+						fmt.Fprintln(stderr)
+					}
+				}
+			}
+		case loop.EventToolCallStart:
+			if verbose && ev.ToolCall != nil {
+				fmt.Fprintf(stderr, "[step %d] tool_call %s %s\n", ev.Step, ev.ToolCall.Name, formatToolArgs(ev.ToolCall.Args))
+			}
+		case loop.EventToolCallResult:
+			if verbose && ev.ToolResult != nil {
+				status := "ok"
+				if ev.ToolResult.IsError {
+					status = "error"
+				}
+				fmt.Fprintf(stderr, "[step %d] tool_result %s (%s)\n", ev.Step, ev.ToolResult.Name, status)
+			}
+		case loop.EventContextCompacted:
+			if verbose && ev.Compaction != nil {
+				fmt.Fprintf(stderr, "[step %d] context_compacted strategy=%s tokens=%d->%d\n",
+					ev.Step, ev.Compaction.Strategy, ev.Compaction.TokensBefore, ev.Compaction.TokensAfter)
+			}
+		}
+	}
+}
+
+func printFinalReply(stdout io.Writer, text string) {
+	if text != "" {
 		fmt.Fprint(stdout, text)
 		if !strings.HasSuffix(text, "\n") {
 			fmt.Fprintln(stdout)
 		}
 	}
-
-	return 0
 }
 
 func isLegacyJSONLSession(val string) bool {

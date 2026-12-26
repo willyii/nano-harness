@@ -894,3 +894,147 @@ func TestImportSessionDeduplicatesMessagesAndLinksParentID(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateSession(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	t0 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := st.CreateSession(ctx, store.Session{
+		ID:        "upd-1",
+		Title:     "Initial Title",
+		WorkDir:   "/work/repo",
+		Model:     "gemini-initial",
+		CreatedAt: t0,
+		UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Add a run so we verify RunCount is preserved across updates.
+	rw, err := st.BeginRun(ctx, "upd-1", store.Run{ID: "run-1", Model: "gemini-initial"}, []provider.Message{
+		provider.NewTextMessage(provider.RoleUser, "hello"),
+	})
+	if err != nil {
+		t.Fatalf("BeginRun: %v", err)
+	}
+	if err := rw.Finish(ctx, loop.Result{Steps: 1, StopReason: loop.StopReasonCompleted}, nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	// Reset updated_at to an older timestamp so we deterministically verify refresh.
+	oldUpdated := t0.Add(time.Minute)
+	if _, err := st.db.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, formatTime(oldUpdated), "upd-1"); err != nil {
+		t.Fatalf("reset updated_at: %v", err)
+	}
+
+	// Partial update: Title only.
+	newTitle := "Renamed Title"
+	updated, err := st.UpdateSession(ctx, "upd-1", store.SessionPatch{Title: &newTitle})
+	if err != nil {
+		t.Fatalf("UpdateSession(title): %v", err)
+	}
+	if updated.Title != "Renamed Title" {
+		t.Errorf("Title = %q, want %q", updated.Title, "Renamed Title")
+	}
+	if updated.Model != "gemini-initial" {
+		t.Errorf("Model = %q, want %q (unchanged)", updated.Model, "gemini-initial")
+	}
+	if updated.WorkDir != "/work/repo" {
+		t.Errorf("WorkDir = %q, want %q", updated.WorkDir, "/work/repo")
+	}
+	if updated.RunCount != 1 {
+		t.Errorf("RunCount = %d, want 1", updated.RunCount)
+	}
+	if !updated.CreatedAt.Equal(t0) {
+		t.Errorf("CreatedAt = %v, want %v", updated.CreatedAt, t0)
+	}
+	if !updated.UpdatedAt.After(oldUpdated) {
+		t.Errorf("UpdatedAt = %v, want after %v", updated.UpdatedAt, oldUpdated)
+	}
+
+	// Partial update: Model only.
+	newModel := "gemini-2.5-pro"
+	updated, err = st.UpdateSession(ctx, "upd-1", store.SessionPatch{Model: &newModel})
+	if err != nil {
+		t.Fatalf("UpdateSession(model): %v", err)
+	}
+	if updated.Title != "Renamed Title" || updated.Model != "gemini-2.5-pro" || updated.RunCount != 1 {
+		t.Errorf("unexpected session after model patch: %+v", updated)
+	}
+
+	// Explicit empty string clears Title and Model.
+	empty := ""
+	cleared, err := st.UpdateSession(ctx, "upd-1", store.SessionPatch{Title: &empty, Model: &empty})
+	if err != nil {
+		t.Fatalf("UpdateSession(clear): %v", err)
+	}
+	if cleared.Title != "" || cleared.Model != "" {
+		t.Errorf("expected empty Title and Model after clear, got Title=%q Model=%q", cleared.Title, cleared.Model)
+	}
+	if cleared.RunCount != 1 {
+		t.Errorf("RunCount = %d, want 1", cleared.RunCount)
+	}
+
+	// Non-existent session returns ErrSessionNotFound.
+	if _, err := st.UpdateSession(ctx, "missing", store.SessionPatch{Title: &newTitle}); !errors.Is(err, store.ErrSessionNotFound) {
+		t.Errorf("UpdateSession(missing) err = %v, want ErrSessionNotFound", err)
+	}
+}
+
+func TestGetRun(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.CreateSession(ctx, store.Session{ID: "sess-a", Model: "gemini-test"}); err != nil {
+		t.Fatalf("CreateSession sess-a: %v", err)
+	}
+	if _, err := st.CreateSession(ctx, store.Session{ID: "sess-b", Model: "gemini-test"}); err != nil {
+		t.Fatalf("CreateSession sess-b: %v", err)
+	}
+
+	rw, err := st.BeginRun(ctx, "sess-a", store.Run{
+		ID:           "run-a1",
+		Model:        "gemini-test",
+		SystemPrompt: "be concise",
+	}, []provider.Message{
+		provider.NewTextMessage(provider.RoleUser, "hi"),
+	})
+	if err != nil {
+		t.Fatalf("BeginRun: %v", err)
+	}
+	if err := rw.Finish(ctx, loop.Result{
+		Steps:      2,
+		StopReason: loop.StopReasonCompleted,
+		Usage:      provider.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+	}, nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	// Found.
+	got, err := st.GetRun(ctx, "sess-a", "run-a1")
+	if err != nil {
+		t.Fatalf("GetRun(sess-a, run-a1): %v", err)
+	}
+	if got.ID != "run-a1" || got.SessionID != "sess-a" || got.Model != "gemini-test" || got.SystemPrompt != "be concise" {
+		t.Errorf("unexpected run metadata: %+v", got)
+	}
+	if got.Steps != 2 || got.StopReason != loop.StopReasonCompleted || got.Usage.TotalTokens != 15 || got.FinishedAt == nil {
+		t.Errorf("unexpected run outcome fields: %+v", got)
+	}
+
+	// Missing session -> ErrSessionNotFound.
+	if _, err := st.GetRun(ctx, "missing-sess", "run-a1"); !errors.Is(err, store.ErrSessionNotFound) {
+		t.Errorf("GetRun(missing-sess) err = %v, want ErrSessionNotFound", err)
+	}
+
+	// Missing run on existing session -> ErrRunNotFound.
+	if _, err := st.GetRun(ctx, "sess-a", "missing-run"); !errors.Is(err, store.ErrRunNotFound) {
+		t.Errorf("GetRun(missing-run) err = %v, want ErrRunNotFound", err)
+	}
+
+	// Run belonging to another session -> ErrRunNotFound.
+	if _, err := st.GetRun(ctx, "sess-b", "run-a1"); !errors.Is(err, store.ErrRunNotFound) {
+		t.Errorf("GetRun(wrong-session) err = %v, want ErrRunNotFound", err)
+	}
+}

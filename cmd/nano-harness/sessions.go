@@ -18,6 +18,7 @@ import (
 	"github.com/WillYii/nano-harness/internal/config"
 	"github.com/WillYii/nano-harness/internal/loop"
 	"github.com/WillYii/nano-harness/internal/provider"
+	"github.com/WillYii/nano-harness/internal/service"
 	"github.com/WillYii/nano-harness/internal/store"
 	"github.com/WillYii/nano-harness/internal/store/sqlite"
 )
@@ -149,6 +150,24 @@ func dbFileExists(path string) (bool, error) {
 	return false, err
 }
 
+func openSessionService(dbPath string, opts service.Options) (*service.Service, func(), error) {
+	s, err := sqlite.Open(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	opts.Store = s
+	svc, err := service.New(opts)
+	if err != nil {
+		_ = s.Close()
+		return nil, nil, err
+	}
+	cleanup := func() {
+		_ = svc.Close()
+		_ = s.Close()
+	}
+	return svc, cleanup, nil
+}
+
 func runSessionsList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("nano-harness sessions list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -199,17 +218,17 @@ func runSessionsList(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	s, err := sqlite.Open(effectiveDBPath)
+	svc, cleanup, err := openSessionService(effectiveDBPath, service.Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	defer func() { _ = s.Close() }()
+	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
 	defer cancel()
 
-	sessions, err := s.ListSessions(ctx, store.ListOptions{
+	sessions, err := svc.ListSessions(ctx, store.ListOptions{
 		Limit:   *limit,
 		WorkDir: strings.TrimSpace(*workDir),
 	})
@@ -300,53 +319,42 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	s, err := sqlite.Open(effectiveDBPath)
+	svc, cleanup, err := openSessionService(effectiveDBPath, service.Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	defer func() { _ = s.Close() }()
+	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
 	defer cancel()
 
-	sess, err := s.GetSession(ctx, sessionID)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	history, err := s.LoadHistory(ctx, sessionID)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	runs, err := s.ListRuns(ctx, sessionID)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	compactions, err := s.ListCompactions(ctx, sessionID)
+	detail, err := svc.GetSession(ctx, sessionID)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
+	sess := detail.Session
+	runs := detail.Runs
+	compactions := detail.Compactions
+
 	if *asJSON {
 		runItems := make([]runJSON, 0, len(runs))
-		for _, r := range runs {
-			runItems = append(runItems, toRunJSON(r))
+		for _, rs := range runs {
+			runItems = append(runItems, toRunJSON(rs.Run))
 		}
 		compItems := make([]compactionJSON, 0, len(compactions))
 		for _, c := range compactions {
 			compItems = append(compItems, toCompactionJSON(c))
 		}
-		detail := sessionDetailJSON{
+		out := sessionDetailJSON{
 			Session:      toSessionJSON(sess),
-			MessageCount: len(history),
+			MessageCount: detail.MessageCount,
 			Compactions:  compItems,
 			Runs:         runItems,
 		}
-		if err := writeJSON(stdout, detail); err != nil {
+		if err := writeJSON(stdout, out); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
@@ -365,7 +373,7 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Created:   %s\n", sess.CreatedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(stdout, "Updated:   %s\n", sess.UpdatedAt.UTC().Format(time.RFC3339))
-	fmt.Fprintf(stdout, "Messages:  %d\n", len(history))
+	fmt.Fprintf(stdout, "Messages:  %d\n", detail.MessageCount)
 	fmt.Fprintf(stdout, "Runs:      %d\n", len(runs))
 	if len(compactions) == 0 {
 		fmt.Fprintf(stdout, "Compactions: 0\n")
@@ -386,7 +394,8 @@ func runSessionsShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout)
 		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "RUN_ID\tSTEPS\tSTOP_REASON\tTOKENS\tSTARTED_AT\tERROR")
-		for _, r := range runs {
+		for _, rs := range runs {
+			r := rs.Run
 			fmt.Fprintf(tw, "%s\t%d\t%s\t%d\t%s\t%s\n",
 				r.ID,
 				r.Steps,
@@ -472,165 +481,64 @@ func runSessionsCompact(args []string, stdout, stderr io.Writer, factory provide
 		return 1
 	}
 
-	s, err := sqlite.Open(effectiveDBPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	defer func() { _ = s.Close() }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
-	defer cancel()
-
-	rawMsgs, err := s.ListMessages(ctx, sessionID)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	activeCtx, err := s.LoadActiveContext(ctx, sessionID)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
+	// Load config eagerly so DefaultModel is available to CompactSession when
+	// summarizing, while deferring any config error until ProviderFactory is
+	// actually invoked (so prune and --dry-run remain unaffected).
+	cfg, cfgErr := config.Load(*envFile)
+	defaultModel := ""
+	if cfgErr == nil {
+		defaultModel = cfg.DefaultModel
 	}
 
-	hasActiveLLMSummary := activeCtx.Compaction != nil && activeCtx.Compaction.Strategy == store.CompactionStrategyLLMSummary
-
-	if strategy == "prune" {
-		if hasActiveLLMSummary {
-			fmt.Fprintf(stderr, "error: session %q already has an active %s compaction (id=%d); use --strategy summarize or --strategy auto to avoid shadowing the existing summary\n",
-				sessionID, store.CompactionStrategyLLMSummary, activeCtx.Compaction.ID)
-			return 1
-		}
-		return runPruneCompact(ctx, s, sessionID, rawMsgs, activeCtx, *keepTurns, *maxToolBytes, *dryRun, *asJSON, stdout, stderr)
-	}
-
-	if strategy == "auto" && !hasActiveLLMSummary {
-		plan, err := compact.PruneToolOutputs(rawMsgs, compact.PruneOptions{
-			KeepTurns:    *keepTurns,
-			MaxToolBytes: *maxToolBytes,
-		})
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		tokensBefore := compact.EstimateMessagesTokens(activeCtx.Messages)
-		newlyPruned := computeNewlyPrunedCount(activeCtx, plan)
-		savings := tokensBefore - plan.TokensAfter
-		if newlyPruned > 0 && tokensBefore > 0 && savings*100 >= tokensBefore*compact.AutoPruneMinSavingsPercent {
-			return finishPruneCompact(ctx, s, sessionID, activeCtx, plan, tokensBefore, newlyPruned, *dryRun, *asJSON, stdout, stderr)
-		}
-	}
-
-	return runSummarizeCompact(ctx, s, sessionID, rawMsgs, activeCtx, compact.SummarizeOptions{
-		Model:        strings.TrimSpace(*modelOverride),
-		KeepTurns:    *keepTurns,
-		MaxToolBytes: *maxToolBytes,
-	}, *envFile, *dryRun, *asJSON, factory, stdout, stderr)
-}
-
-func computeNewlyPrunedCount(activeCtx store.ActiveContext, plan compact.PruneResult) int {
-	if plan.PrunedCount <= 0 || plan.ThroughMessageID <= 0 {
-		return 0
-	}
-	if activeCtx.Compaction == nil {
-		return plan.PrunedCount
-	}
-	return countNewlyPrunedToolResults(activeCtx.Messages, plan.Messages)
-}
-
-func runPruneCompact(
-	ctx context.Context,
-	s store.Store,
-	sessionID string,
-	rawMsgs []store.StoredMessage,
-	activeCtx store.ActiveContext,
-	keepTurns int,
-	maxToolBytes int,
-	dryRun bool,
-	asJSON bool,
-	stdout, stderr io.Writer,
-) int {
-	plan, err := compact.PruneToolOutputs(rawMsgs, compact.PruneOptions{
-		KeepTurns:    keepTurns,
-		MaxToolBytes: maxToolBytes,
+	svc, cleanup, err := openSessionService(effectiveDBPath, service.Options{
+		DefaultModel: defaultModel,
+		ProviderFactory: func(pctx context.Context) (provider.Provider, error) {
+			if cfgErr != nil {
+				return nil, cfgErr
+			}
+			return factory(pctx, cfg)
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	defer cleanup()
 
-	tokensBefore := compact.EstimateMessagesTokens(activeCtx.Messages)
-	newlyPruned := computeNewlyPrunedCount(activeCtx, plan)
-	return finishPruneCompact(ctx, s, sessionID, activeCtx, plan, tokensBefore, newlyPruned, dryRun, asJSON, stdout, stderr)
-}
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
 
-func finishPruneCompact(
-	ctx context.Context,
-	s store.Store,
-	sessionID string,
-	activeCtx store.ActiveContext,
-	plan compact.PruneResult,
-	tokensBefore int,
-	newlyPruned int,
-	dryRun bool,
-	asJSON bool,
-	stdout, stderr io.Writer,
-) int {
-	if newlyPruned == 0 {
-		if asJSON {
-			if err := writeJSON(stdout, compactResultJSON{
-				SessionID:    sessionID,
-				Strategy:     store.CompactionStrategyToolPrune,
-				TokensBefore: tokensBefore,
-				TokensAfter:  tokensBefore,
-				Compacted:    false,
-				DryRun:       dryRun,
-			}); err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-			return 0
-		}
-		fmt.Fprintln(stdout, "Nothing to compact.")
-		return 0
-	}
-
-	tokensAfter := plan.TokensAfter
-	var parentID int64
-	if activeCtx.Compaction != nil {
-		parentID = activeCtx.Compaction.ID
-	}
-
-	var compactionID int64
-	if !dryRun {
-		saved, err := s.SaveCompaction(ctx, store.Compaction{
-			SessionID:          sessionID,
-			ParentCompactionID: parentID,
-			ThroughMessageID:   plan.ThroughMessageID,
-			Strategy:           store.CompactionStrategyToolPrune,
-			MetadataJSON:       plan.MetadataJSON,
-			TokensBefore:       tokensBefore,
-			TokensAfter:        tokensAfter,
-		})
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
+	res, err := svc.CompactSession(ctx, sessionID, service.CompactRequest{
+		Strategy:     strategy,
+		KeepTurns:    keepTurns,
+		MaxToolBytes: *maxToolBytes,
+		Model:        strings.TrimSpace(*modelOverride),
+		DryRun:       *dryRun,
+	})
+	if err != nil {
+		if errors.Is(err, provider.ErrMissingAPIKey) {
+			fmt.Fprintf(stderr, "error: %v (set GEMINI_API_KEY in environment or %s)\n", err, *envFile)
 			return 1
 		}
-		compactionID = saved.ID
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
 
-	if asJSON {
+	if *asJSON {
 		if err := writeJSON(stdout, compactResultJSON{
-			SessionID:          sessionID,
-			CompactionID:       compactionID,
-			ParentCompactionID: parentID,
-			Strategy:           store.CompactionStrategyToolPrune,
-			ThroughMessageID:   plan.ThroughMessageID,
-			PrunedToolResults:  newlyPruned,
-			TokensBefore:       tokensBefore,
-			TokensAfter:        tokensAfter,
-			Compacted:          !dryRun,
-			DryRun:             dryRun,
+			SessionID:            res.SessionID,
+			CompactionID:         res.CompactionID,
+			ParentCompactionID:   res.ParentCompactionID,
+			Strategy:             res.Strategy,
+			Model:                res.Model,
+			ThroughMessageID:     res.ThroughMessageID,
+			PrunedToolResults:    res.PrunedToolResults,
+			MessageCount:         res.MessageCount,
+			EstimatedInputTokens: res.EstimatedInputTokens,
+			TokensBefore:         res.TokensBefore,
+			TokensAfter:          res.TokensAfter,
+			Compacted:            res.Compacted,
+			DryRun:               res.DryRun,
 		}); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -638,67 +546,8 @@ func finishPruneCompact(
 		return 0
 	}
 
-	if dryRun {
-		fmt.Fprintf(stdout, "Dry run: would compact session %s (strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
-			sessionID,
-			store.CompactionStrategyToolPrune,
-			plan.ThroughMessageID,
-			newlyPruned,
-			tokensBefore,
-			tokensAfter,
-		)
-	} else {
-		fmt.Fprintf(stdout, "Compacted session %s (id=%d, strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
-			sessionID,
-			compactionID,
-			store.CompactionStrategyToolPrune,
-			plan.ThroughMessageID,
-			newlyPruned,
-			tokensBefore,
-			tokensAfter,
-		)
-	}
-	return 0
-}
-
-func runSummarizeCompact(
-	ctx context.Context,
-	s store.Store,
-	sessionID string,
-	rawMsgs []store.StoredMessage,
-	activeCtx store.ActiveContext,
-	opts compact.SummarizeOptions,
-	envFile string,
-	dryRun bool,
-	asJSON bool,
-	factory providerFactory,
-	stdout, stderr io.Writer,
-) int {
-	plan, err := compact.PlanSummarize(rawMsgs, activeCtx.Compaction, opts)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-
-	hasActiveLLMSummary := activeCtx.Compaction != nil && activeCtx.Compaction.Strategy == store.CompactionStrategyLLMSummary
-
-	if plan.ThroughMessageID == 0 {
-		if asJSON {
-			if err := writeJSON(stdout, compactResultJSON{
-				SessionID:          sessionID,
-				ParentCompactionID: plan.ParentCompactionID,
-				Strategy:           store.CompactionStrategyLLMSummary,
-				TokensBefore:       plan.TokensBefore,
-				TokensAfter:        plan.TokensBefore,
-				Compacted:          false,
-				DryRun:             dryRun,
-			}); err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-			return 0
-		}
-		if hasActiveLLMSummary {
+	if !res.Compacted && res.ThroughMessageID == 0 {
+		if res.Strategy == store.CompactionStrategyLLMSummary && res.HasActiveLLMSummary {
 			fmt.Fprintln(stdout, "Nothing new to compact.")
 		} else {
 			fmt.Fprintln(stdout, "Nothing to compact.")
@@ -706,102 +555,49 @@ func runSummarizeCompact(
 		return 0
 	}
 
-	if dryRun {
-		if asJSON {
-			if err := writeJSON(stdout, compactResultJSON{
-				SessionID:            sessionID,
-				ParentCompactionID:   plan.ParentCompactionID,
-				Strategy:             store.CompactionStrategyLLMSummary,
-				Model:                opts.Model,
-				ThroughMessageID:     plan.ThroughMessageID,
-				MessageCount:         plan.MessageCount,
-				EstimatedInputTokens: plan.EstimatedInputTokens,
-				TokensBefore:         plan.TokensBefore,
-				TokensAfter:          plan.TokensBefore,
-				Compacted:            false,
-				DryRun:               true,
-			}); err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 1
-			}
-			return 0
+	if res.Strategy == store.CompactionStrategyToolPrune {
+		if res.DryRun {
+			fmt.Fprintf(stdout, "Dry run: would compact session %s (strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
+				res.SessionID,
+				res.Strategy,
+				res.ThroughMessageID,
+				res.PrunedToolResults,
+				res.TokensBefore,
+				res.TokensAfter,
+			)
+		} else {
+			fmt.Fprintf(stdout, "Compacted session %s (id=%d, strategy=%s, through_message_id=%d, pruned_tool_results=%d, tokens=%d -> %d)\n",
+				res.SessionID,
+				res.CompactionID,
+				res.Strategy,
+				res.ThroughMessageID,
+				res.PrunedToolResults,
+				res.TokensBefore,
+				res.TokensAfter,
+			)
 		}
+		return 0
+	}
+
+	if res.DryRun {
 		fmt.Fprintf(stdout, "Dry run: would compact session %s (strategy=%s, through_message_id=%d, messages=%d, estimated_input_tokens=%d, tokens_before=%d)\n",
-			sessionID,
-			store.CompactionStrategyLLMSummary,
-			plan.ThroughMessageID,
-			plan.MessageCount,
-			plan.EstimatedInputTokens,
-			plan.TokensBefore,
+			res.SessionID,
+			res.Strategy,
+			res.ThroughMessageID,
+			res.MessageCount,
+			res.EstimatedInputTokens,
+			res.TokensBefore,
 		)
 		return 0
 	}
 
-	cfg, err := config.Load(envFile)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	p, err := factory(ctx, cfg)
-	if err != nil {
-		if errors.Is(err, provider.ErrMissingAPIKey) {
-			fmt.Fprintf(stderr, "error: %v (set GEMINI_API_KEY in environment or %s)\n", err, envFile)
-			return 1
-		}
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-
-	res, err := compact.Summarize(ctx, p, rawMsgs, activeCtx.Compaction, opts)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	if res.Model == "" {
-		res.Model = cfg.DefaultModel
-	}
-
-	saved, err := s.SaveCompaction(ctx, store.Compaction{
-		SessionID:          sessionID,
-		ParentCompactionID: res.ParentCompactionID,
-		ThroughMessageID:   res.ThroughMessageID,
-		Strategy:           store.CompactionStrategyLLMSummary,
-		SummaryText:        res.SummaryText,
-		Model:              res.Model,
-		TokensBefore:       res.TokensBefore,
-		TokensAfter:        res.TokensAfter,
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-
-	if asJSON {
-		if err := writeJSON(stdout, compactResultJSON{
-			SessionID:          sessionID,
-			CompactionID:       saved.ID,
-			ParentCompactionID: res.ParentCompactionID,
-			Strategy:           store.CompactionStrategyLLMSummary,
-			Model:              res.Model,
-			ThroughMessageID:   res.ThroughMessageID,
-			MessageCount:       plan.MessageCount,
-			TokensBefore:       res.TokensBefore,
-			TokensAfter:        res.TokensAfter,
-			Compacted:          true,
-		}); err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
 	fmt.Fprintf(stdout, "Compacted session %s (id=%d, strategy=%s, model=%s, through_message_id=%d, messages=%d, tokens=%d -> %d)\n",
-		sessionID,
-		saved.ID,
-		store.CompactionStrategyLLMSummary,
+		res.SessionID,
+		res.CompactionID,
+		res.Strategy,
 		res.Model,
 		res.ThroughMessageID,
-		plan.MessageCount,
+		res.MessageCount,
 		res.TokensBefore,
 		res.TokensAfter,
 	)
@@ -889,17 +685,17 @@ func runSessionsDelete(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	s, err := sqlite.Open(effectiveDBPath)
+	svc, cleanup, err := openSessionService(effectiveDBPath, service.Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	defer func() { _ = s.Close() }()
+	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
 	defer cancel()
 
-	if err := s.DeleteSession(ctx, sessionID); err != nil {
+	if err := svc.DeleteSession(ctx, sessionID); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -954,18 +750,18 @@ func runSessionsExport(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	s, err := sqlite.Open(effectiveDBPath)
+	svc, cleanup, err := openSessionService(effectiveDBPath, service.Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	defer func() { _ = s.Close() }()
+	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
 	defer cancel()
 
 	// Verify session exists before opening/creating --out file.
-	if _, err := s.GetSession(ctx, sessionID); err != nil {
+	if _, err := svc.GetSession(ctx, sessionID); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -988,7 +784,7 @@ func runSessionsExport(args []string, stdout, stderr io.Writer) int {
 		target = f
 	}
 
-	exportErr := store.ExportJSONL(ctx, s, sessionID, target)
+	exportErr := svc.ExportJSONL(ctx, sessionID, target)
 	if outFile != nil {
 		closeErr := outFile.Close()
 		if exportErr == nil && closeErr != nil {
@@ -1057,17 +853,17 @@ func runSessionsImport(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	s, err := sqlite.Open(effectiveDBPath)
+	svc, cleanup, err := openSessionService(effectiveDBPath, service.Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	defer func() { _ = s.Close() }()
+	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
 	defer cancel()
 
-	sess, err := store.ImportJSONL(ctx, s, sessionID, f)
+	sess, err := svc.ImportJSONL(ctx, sessionID, f)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

@@ -1,6 +1,6 @@
 # RFC-0017: In-Process Agent Service & Concurrency Control
 
-- **Status**: Approved
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-26
 - **Updated**: 2026-12-26
@@ -75,7 +75,7 @@ type Options struct {
 	ContextLimit     int             // default: compact.DefaultContextLimit
 	CompactThreshold float64         // default: compact.DefaultCompactThreshold
 	DefaultMaxSteps  int             // default: loop.DefaultMaxSteps
-	DefaultRunTimeout time.Duration  // default: 3 * time.Minute (0 disables timeout)
+	DefaultRunTimeout time.Duration  // default: 3 * time.Minute (0 uses default; < 0 disables timeout)
 	FinishTimeout    time.Duration   // default: 5 * time.Second for RunWriter.Finish on cancel/shutdown
 }
 
@@ -234,7 +234,7 @@ func (s *Service) ImportJSONL(ctx context.Context, sessionID string, r io.Reader
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `go test -race ./...` passes across the entire repository, including new `internal/service` tests covering:
+- [x] `go test -race ./...` passes across the entire repository, including new `internal/service` tests covering:
   - Session CRUD (`CreateSession`, `GetSession`, `ListSessions`, `UpdateSession`, `DeleteSession`) and read-only calls with nil/missing provider.
   - Concurrent `StartRun` on the same session returns `ErrSessionBusy` while runs on different sessions execute concurrently.
   - `CompactSession` and `DeleteSession` return `ErrSessionBusy` while a run is active on that session.
@@ -243,9 +243,9 @@ func (s *Service) ImportJSONL(ctx context.Context, sessionID string, r io.Reader
   - Slow subscriber overflow drops the slow subscriber cleanly without blocking `Runner.Run` or other subscribers.
   - `AllowedWorkDirs` accepts subdirectories inside allowed roots and rejects symlink/parent-traversal escapes with `ErrWorkDirNotAllowed`.
   - `Shutdown` rejects new runs (`ErrServiceClosed`), cancels in-flight runs, and waits for `RunWriter.Finish` before returning.
-- [ ] All existing `cmd/nano-harness` tests (`main_test.go`, `sessions_test.go`, `sessions_compact_test.go`, `auto_compact_test.go`) pass unchanged after refactoring CLI onto `internal/service`.
-- [ ] `gofmt -l .` produces no output and `go vet ./...` passes cleanly.
-- [ ] Zero new external dependencies added to `go.mod`.
+- [x] All existing `cmd/nano-harness` tests (`main_test.go`, `sessions_test.go`, `sessions_compact_test.go`, `auto_compact_test.go`) pass unchanged after refactoring CLI onto `internal/service`.
+- [x] `gofmt -l .` produces no output and `go vet ./...` passes cleanly.
+- [x] Zero new external dependencies added to `go.mod`.
 
 ## 8. Open Questions
 
@@ -253,4 +253,9 @@ None — all core decisions were aligned in [RFC-0010](./0010-agent-service-and-
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Key files added/modified**:
+  - `internal/store/store.go`, `internal/store/sqlite/sqlite.go`, `internal/store/sqlite/sqlite_test.go`: added `SessionPatch`, `UpdateSession`, and `GetRun` with zero SQLite schema changes.
+  - `internal/service/errors.go`, `internal/service/types.go`, `internal/service/service.go`, `internal/service/run.go`, `internal/service/service_test.go`: implemented the in-process `Service`, lazy provider caching, symlink-safe `AllowedWorkDirs` containment, per-session locking (`ErrSessionBusy`), `startingSessions` publication barrier (preventing false `RunStateInterrupted` across concurrent `StartRun` / `GetRun` / `CancelRun` interleavings), detached async execution with panic recovery and `RunWriter.Finish`-before-`run_completed` terminal ordering, gapless `SubscribeRun` (snapshot + live tail + slow-consumer drop), `CompactSession`, JSONL interop, and graceful `Shutdown`.
+  - `cmd/nano-harness/main.go`, `cmd/nano-harness/sessions.go`, `cmd/nano-harness/service_cli_test.go`: refactored SQLite `--session` execution and all 6 `sessions` subcommands (`list`, `show`, `compact`, `delete`, `export`, `import`) to delegate to `internal/service` while keeping legacy `.jsonl` and stateless `--prompt` modes and all existing CLI tests unchanged.
+- **Minor spec alignment**: Clarified `Options.DefaultRunTimeout` so `0` applies the default (`3 * time.Minute`) and negative values disable the timeout (idiomatic Go zero-value semantics).
+- **Next step**: Implement [RFC-0018](./0018-http-sse-agent-server.md) (`internal/server` + `nano-harness serve`) on top of `internal/service`.
