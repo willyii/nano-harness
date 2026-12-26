@@ -1,6 +1,6 @@
 # RFC-0018: Localhost HTTP + SSE Agent Server
 
-- **Status**: Approved
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-26
 - **Updated**: 2026-12-26
@@ -189,7 +189,7 @@ All non-2xx JSON errors follow a uniform structure:
 
 ## 7. Acceptance Criteria & Verification
 
-- [ ] `go test -race ./...` passes, including `internal/server` integration tests (with mock provider + temp SQLite DB) verifying:
+- [x] `go test -race ./...` passes, including `internal/server` integration tests (with mock provider + temp SQLite DB) verifying:
   - Full session lifecycle (`POST`, `GET`, `PATCH`, `DELETE`, `GET /messages?view=raw|active`).
   - `POST /v1/sessions/{id}/runs` returns `202` and streams all events (`run_started` .. `run_completed`) over `GET .../events` SSE.
   - Disconnecting an SSE client mid-run does **not** cancel the run; reconnecting with `Last-Event-ID` replays missed events with zero duplicates and receives `run_completed`.
@@ -199,9 +199,9 @@ All non-2xx JSON errors follow a uniform structure:
   - Creating a session with a `workdir` outside `AllowedWorkDirs` returns `403` (`workdir_not_allowed`).
   - Manual compaction (`POST .../compact`), JSONL `GET .../export`, and `POST /v1/sessions/import` round-trip cleanly.
   - Graceful shutdown drains an active run + open SSE client cleanly without hanging.
-- [ ] `nano-harness serve --addr 0.0.0.0:8080` without `NANO_HARNESS_API_TOKEN` exits with code `2` and an actionable error message.
-- [ ] Smoke test with `nano-harness serve` + `curl` verifies creating a session, starting a run, and streaming SSE events locally.
-- [ ] `gofmt -l .` produces no output, `go vet ./...` passes, and `go.mod` has zero new dependencies.
+- [x] `nano-harness serve --addr 0.0.0.0:8080` without `NANO_HARNESS_API_TOKEN` exits with code `2` and an actionable error message.
+- [x] Smoke test with `nano-harness serve` + `curl` verifies creating a session, starting a run, and streaming SSE events locally.
+- [x] `gofmt -l .` produces no output, `go vet ./...` passes, and `go.mod` has zero new dependencies.
 
 ## 8. Open Questions
 
@@ -209,4 +209,9 @@ None — all core decisions were aligned in [RFC-0010](./0010-agent-service-and-
 
 ## 9. Implementation Notes
 
-*(To be filled in during/after implementation.)*
+- **Key files added/modified**:
+  - `internal/config/config.go`, `internal/config/config_test.go`, `.env.example`: added `DefaultServerAddr` (`127.0.0.1:8080`), `ServerAddr` (`NANO_HARNESS_ADDR`), `APIToken` (`NANO_HARNESS_API_TOKEN`, redacted in `String()`/`GoString()`), and `AllowedWorkDirs` (`NANO_HARNESS_ALLOWED_WORKDIRS`).
+  - `internal/server/server.go`, `internal/server/errors.go`, `internal/server/handlers.go`, `internal/server/sse.go`, `internal/server/server_test.go`: zero-dependency `net/http` `/v1` REST + SSE server (`http.ServeMux` Go 1.22+ pattern routing, `responseTracker.Unwrap()` for `http.ResponseController` SSE flush/deadline control, constant-time Bearer auth protecting all non-`/healthz` paths when enabled, strict JSON decoding, `http.MaxBytesReader` caps with `413 payload_too_large`, SSE `Last-Event-ID`/`?after_seq=N` cursor replay + live tail + `: keepalive` + `sseFieldSanitizer` frame-injection defense + `slow_consumer` handling + `?format=json`/`Accept` negotiation).
+  - `cmd/nano-harness/main.go`, `cmd/nano-harness/serve.go`, `cmd/nano-harness/serve_test.go`: added `nano-harness serve` subcommand with pre-bind non-loopback auth guard (exit `2`), repeatable `--allow-workdir` defaulting to `[effectiveWorkDir]`, `provider.ErrMissingAPIKey` -> `503 service_unavailable` wrapping, secret-free startup logging, and ordered graceful shutdown (`svc.Shutdown` -> `httpServer.Shutdown` -> `store.Close`).
+  - `README.md`: updated architecture diagram, building blocks, `nano-harness serve` quick start, and roadmap for the completed `RFC-0010` (`0017` + `0018`) milestone.
+- **Follow-up ideas**: Remote CLI client mode (`--server <url>`), Unix domain socket listener option, and CORS / Web UI static hosting in a dedicated frontend RFC.

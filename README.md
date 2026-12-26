@@ -2,7 +2,7 @@
 
 > A minimal, hackable AI agent harness built from scratch.
 
-> **Status:** v0.2 (active development). Core agent loop, Gemini provider, local tools, JSONL trajectory tracing, SQLite-backed session management, and 3-tier automatic context compaction are implemented; RFC-driven iteration is ongoing.
+> **Status:** v0.3 (active development). Core agent loop, Gemini provider, local tools, JSONL trajectory tracing, SQLite-backed session management, 3-tier automatic context compaction, in-process Agent Service, and localhost HTTP + SSE server (`nano-harness serve`) are implemented; RFC-driven iteration is ongoing.
 
 ## Overview
 
@@ -12,27 +12,32 @@
 
 ```mermaid
 flowchart LR
-    Caller["Caller\n(CLI / Future HTTP+SSE Server)"]
-    Runner["internal/loop\nCore Agent Loop (RFC-0003)"]
-    Provider["internal/provider\nModel Provider (RFC-0002)"]
+    CLI["CLI\n(cmd/nano-harness)"]
+    HTTP["HTTP + SSE Server\ninternal/server (RFC-0018)"]
+    Service["Agent Service\ninternal/service (RFC-0017)"]
+    Runner["Core Agent Loop\ninternal/loop (RFC-0003)"]
+    Provider["Model Provider\ninternal/provider (RFC-0002)"]
     ToolExec["loop.ToolExecutor\n(Consumer Interface)"]
-    ToolReg["internal/tool\nLocal Tools (RFC-0004)"]
+    ToolReg["Local Tools\ninternal/tool (RFC-0004)"]
     CompHook["loop.Compactor\n(Optional Hook)"]
-    Compact["internal/compact\nTier 1/2 & Auto Compaction (RFC-0013..0015)"]
+    Compact["Context Compaction\ninternal/compact (RFC-0013..0015)"]
     Observer["EventHandler\n(OnEvent Stream)"]
-    Trace["internal/trace\nJSONL Tracer (RFC-0005)"]
-    Store["internal/store/sqlite\nSQLite Session Store (RFC-0011)"]
+    Trace["JSONL Tracer\ninternal/trace (RFC-0005)"]
+    Store["SQLite Session Store\ninternal/store/sqlite (RFC-0011)"]
 
-    Caller -->|"Run(ctx, history)"| Runner
+    CLI -->|"in-process API"| Service
+    HTTP -->|"/v1 REST + SSE"| Service
+    Service -->|"Run(ctx, history)"| Runner
+    Service -->|"sessions, runs, compactions"| Store
     Runner -->|"Generate(ctx, req)"| Provider
     Runner -->|"Definitions() / Execute()"| ToolExec
     ToolReg -.->|"implements implicitly"| ToolExec
     Runner -->|"Compact(ctx, msgs, meta)"| CompHook
     Compact -.->|"implements implicitly"| CompHook
     Runner -->|"Lifecycle Events"| Observer
-    Observer -.->|"renders / streams"| Caller
+    Observer -.->|"fan-out / SSE replay+live"| Service
     Observer -.->|"records trajectory"| Trace
-    Observer -.->|"persists sessions & compactions"| Store
+    Observer -.->|"persists events & messages"| Store
 ```
 
 *(See [RFC-0003](./rfcs/0003-core-agent-loop.md) for the full agent loop state machine and [rfcs/](./rfcs/README.md) for all design docs.)*
@@ -45,7 +50,9 @@ flowchart LR
 - **Observability (`internal/trace`)** *(Implemented — RFC-0005)*: Zero-dependency, append-friendly JSONL trajectory tracing (`--trace`) capturing full requests, responses, tool calls, and compaction events.
 - **Sessions & SQLite Store (`internal/store`, `internal/store/sqlite`)** *(Implemented — RFC-0006, RFC-0011, RFC-0012)*: Durable multi-turn sessions (`--session <id>`) in a zero-CGO SQLite database (`~/.nano-harness/sessions.db`, configurable via `NANO_HARNESS_DB` or `--db`), crash-safe resume, `sessions` CLI management (`list`, `show`, `delete`, `export`, `import`), optional `--trace` teeing, and backwards-compatible `.jsonl` file sessions.
 - **Context Compaction (`internal/compact`)** *(Implemented — RFC-0013, RFC-0014, RFC-0015)*: Non-destructive SQLite compaction checkpoints (`messages` raw history stays 100% intact) with deterministic Tier 1 tool-output pruning, Tier 2 O(delta) LLM structured summarization (`sessions compact --strategy auto|prune|summarize`), and automatic pre-run + mid-loop token-budget compaction with progressive intra-turn cut boundaries (`--context-limit`, `--no-auto-compact`).
-- **Next Up** *(Planned)*: Conversation branching & time-travel (`RFC-0009`), Agent Service & HTTP API (`RFC-0010`), Long-Horizon Context Engineering (`RFC-0016`), and evaluation harnesses.
+- **Agent Service (`internal/service`)** *(Implemented — RFC-0017)*: Transport-agnostic in-process conversation orchestrator shared by the CLI and HTTP server with session CRUD, symlink-safe `AllowedWorkDirs` containment, detached async runs, per-session mutual exclusion (`ErrSessionBusy`), explicit cancellation, gapless `SubscribeRun` (replay + live fan-out with slow-consumer drop), manual compaction, JSONL interop, and graceful shutdown.
+- **HTTP + SSE Agent Server (`internal/server`)** *(Implemented — RFC-0018)*: Zero-dependency stdlib `net/http` `/v1` JSON REST + Server-Sent Events daemon (`nano-harness serve`) bound to `127.0.0.1:8080` by default, with optional static Bearer token auth (mandatory on non-loopback binds), `Last-Event-ID` / `?after_seq=N` reconnectable SSE streaming, keepalive heartbeats, and ordered graceful shutdown.
+- **Next Up** *(Planned)*: Conversation branching & time-travel (`RFC-0009`), Long-Horizon Context Engineering (`RFC-0016`), and evaluation harnesses.
 
 ## Development Workflow
 
@@ -122,6 +129,32 @@ go run ./cmd/nano-harness sessions compact --strategy prune --keep-turns 4 --max
 go run ./cmd/nano-harness sessions compact --strategy summarize --model gemini-2.5-flash --keep-turns 4 demo
 ```
 
+### Agent Service (HTTP + SSE)
+
+```bash
+# Start the local HTTP + SSE agent server (binds 127.0.0.1:8080 by default;
+# set NANO_HARNESS_API_TOKEN or --api-token for Bearer auth — required on non-loopback binds)
+go run ./cmd/nano-harness serve --addr 127.0.0.1:8080
+
+# Create a session, dispatch an async run, and stream live SSE events
+curl -s -X POST http://127.0.0.1:8080/v1/sessions \
+  -H "Content-Type: application/json" \
+  -d '{"id":"api-demo","title":"API Demo"}'
+
+RUN_ID=$(curl -s -X POST http://127.0.0.1:8080/v1/sessions/api-demo/runs \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"List the files in this repo and summarize the layout"}' \
+  | jq -r '.run_id')
+
+curl -N "http://127.0.0.1:8080/v1/sessions/api-demo/runs/${RUN_ID}/events"
+
+# Inspect messages (raw or compacted active view), cancel an active run, or compact
+curl -s "http://127.0.0.1:8080/v1/sessions/api-demo/messages?view=raw" | jq .
+curl -s -X POST "http://127.0.0.1:8080/v1/sessions/api-demo/runs/${RUN_ID}/cancel" | jq .
+curl -s -X POST "http://127.0.0.1:8080/v1/sessions/api-demo/compact" \
+  -H "Content-Type: application/json" -d '{"dry_run":true}' | jq .
+```
+
 ### Build & Verify
 
 ```bash
@@ -136,8 +169,8 @@ go test -race -cover ./...
 - [x] Core Go foundation, Gemini provider, agent loop, local tools & JSONL tracing (`v0.1.0-starter`, `RFC-0001`–`0005`)
 - [x] Conversation sessions, SQLite store backend & session CLI / JSONL interop (`RFC-0006`, `0011`, `0012`)
 - [x] Non-destructive 3-tier context compaction: tool pruning, O(delta) LLM summarization & automatic mid-loop compaction (`RFC-0013`–`0015`)
+- [x] Agent service & localhost HTTP + SSE conversation API (`RFC-0010`, `0017`, `0018`)
 - [ ] Conversation branching & time-travel editing (`RFC-0009`)
-- [ ] Agent service & HTTP conversation management API (`RFC-0010`)
 - [ ] Long-horizon context engineering: observation offloading, pinned scratchpad & subagent isolation (`RFC-0016`)
 - [ ] Evaluation harness & examples
 

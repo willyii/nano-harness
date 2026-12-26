@@ -72,6 +72,12 @@ func runWithContext(sigCtx context.Context, args []string, stdout, stderr io.Wri
 	if len(args) > 0 && args[0] == "sessions" {
 		return runSessions(args[1:], stdout, stderr, factory)
 	}
+	if len(args) > 0 && args[0] == "serve" {
+		if sigCtx != nil {
+			return runServeWithContext(sigCtx, args[1:], stdout, stderr, factory, nil)
+		}
+		return runServe(args[1:], stdout, stderr, factory)
+	}
 
 	fs := flag.NewFlagSet("nano-harness", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -92,7 +98,8 @@ func runWithContext(sigCtx context.Context, args []string, stdout, stderr io.Wri
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: nano-harness [flags]\n")
-		fmt.Fprintf(fs.Output(), "       nano-harness sessions <list|show|compact|delete|export|import> [flags]\n\n")
+		fmt.Fprintf(fs.Output(), "       nano-harness sessions <list|show|compact|delete|export|import> [flags]\n")
+		fmt.Fprintf(fs.Output(), "       nano-harness serve [flags]\n\n")
 		fmt.Fprintf(fs.Output(), "A minimal, hackable AI agent harness.\n\n")
 		fmt.Fprintf(fs.Output(), "Flags:\n")
 		fs.PrintDefaults()

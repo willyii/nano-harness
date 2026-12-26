@@ -20,12 +20,17 @@ const (
 	DefaultContextLimit = 128000
 	// DefaultCompactThreshold is the default fraction of ContextLimit that triggers auto-compaction.
 	DefaultCompactThreshold = 0.75
+	// DefaultServerAddr is the default loopback host:port for nano-harness serve.
+	DefaultServerAddr = "127.0.0.1:8080"
 
 	envGeminiAPIKey     = "GEMINI_API_KEY"
 	envGeminiModel      = "GEMINI_MODEL"
 	envNanoHarnessDB    = "NANO_HARNESS_DB"
 	envContextLimit     = "NANO_HARNESS_CONTEXT_LIMIT"
 	envCompactThreshold = "NANO_HARNESS_COMPACT_THRESHOLD"
+	envServerAddr       = "NANO_HARNESS_ADDR"
+	envAPIToken         = "NANO_HARNESS_API_TOKEN"
+	envAllowedWorkDirs  = "NANO_HARNESS_ALLOWED_WORKDIRS"
 
 	redactedValue = "[REDACTED]"
 )
@@ -40,36 +45,45 @@ type Config struct {
 	DBPath           string
 	ContextLimit     int
 	CompactThreshold float64
+	ServerAddr       string
+	APIToken         string
+	AllowedWorkDirs  []string
 }
 
 // String returns a safe string representation of Config with secrets redacted.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q, ContextLimit:%d, CompactThreshold:%g}",
-		c.redactedAPIKey(),
+		"Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q, ContextLimit:%d, CompactThreshold:%g, ServerAddr:%q, APIToken:%q, AllowedWorkDirs:%q}",
+		redactSecret(c.GeminiAPIKey),
 		c.DefaultModel,
 		c.WorkDir,
 		c.DBPath,
 		c.ContextLimit,
 		c.CompactThreshold,
+		c.ServerAddr,
+		redactSecret(c.APIToken),
+		c.AllowedWorkDirs,
 	)
 }
 
 // GoString returns a safe Go-syntax representation of Config with secrets redacted.
 func (c Config) GoString() string {
 	return fmt.Sprintf(
-		"config.Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q, ContextLimit:%d, CompactThreshold:%g}",
-		c.redactedAPIKey(),
+		"config.Config{GeminiAPIKey:%q, DefaultModel:%q, WorkDir:%q, DBPath:%q, ContextLimit:%d, CompactThreshold:%g, ServerAddr:%q, APIToken:%q, AllowedWorkDirs:%#v}",
+		redactSecret(c.GeminiAPIKey),
 		c.DefaultModel,
 		c.WorkDir,
 		c.DBPath,
 		c.ContextLimit,
 		c.CompactThreshold,
+		c.ServerAddr,
+		redactSecret(c.APIToken),
+		c.AllowedWorkDirs,
 	)
 }
 
-func (c Config) redactedAPIKey() string {
-	if c.GeminiAPIKey == "" {
+func redactSecret(val string) string {
+	if val == "" {
 		return ""
 	}
 	return redactedValue
@@ -117,6 +131,23 @@ func Load(envFile string) (Config, error) {
 		compactThreshold = parsed
 	}
 
+	serverAddr, _ := lookupEnv(envServerAddr, fileValues)
+	serverAddr = strings.TrimSpace(serverAddr)
+	if serverAddr == "" {
+		serverAddr = DefaultServerAddr
+	}
+
+	apiToken, _ := lookupEnv(envAPIToken, fileValues)
+
+	var allowedWorkDirs []string
+	if rawDirs, ok := lookupEnv(envAllowedWorkDirs, fileValues); ok && strings.TrimSpace(rawDirs) != "" {
+		for _, seg := range strings.Split(rawDirs, ",") {
+			if dir := strings.TrimSpace(seg); dir != "" {
+				allowedWorkDirs = append(allowedWorkDirs, dir)
+			}
+		}
+	}
+
 	return Config{
 		GeminiAPIKey:     apiKey,
 		DefaultModel:     model,
@@ -124,6 +155,9 @@ func Load(envFile string) (Config, error) {
 		DBPath:           dbPath,
 		ContextLimit:     contextLimit,
 		CompactThreshold: compactThreshold,
+		ServerAddr:       serverAddr,
+		APIToken:         apiToken,
+		AllowedWorkDirs:  allowedWorkDirs,
 	}, nil
 }
 

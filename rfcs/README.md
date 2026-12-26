@@ -63,9 +63,9 @@ Design documents for `nano-harness`. Every significant architectural decision, n
 
 | RFC | Title | Status | Depends On | Created | Updated |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [0010](./0010-agent-service-and-conversation-api.md) | Agent Service & Conversation Management API (Split → 0017, 0018) | Approved | 0011, 0012, 0015 | 2026-12-25 | 2026-12-26 |
+| [0010](./0010-agent-service-and-conversation-api.md) | Agent Service & Conversation Management API (Split → 0017, 0018) | Implemented | 0011, 0012, 0015 | 2026-12-25 | 2026-12-26 |
 | [0017](./0017-in-process-agent-service.md) | In-Process Agent Service & Concurrency Control | Implemented | 0011, 0012, 0015 | 2026-12-26 | 2026-12-26 |
-| [0018](./0018-http-sse-agent-server.md) | Localhost HTTP + SSE Agent Server | Approved | 0017 | 2026-12-26 | 2026-12-26 |
+| [0018](./0018-http-sse-agent-server.md) | Localhost HTTP + SSE Agent Server | Implemented | 0017 | 2026-12-26 | 2026-12-26 |
 
 ### Upcoming / Planned
 

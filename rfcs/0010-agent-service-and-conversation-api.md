@@ -1,6 +1,6 @@
 # RFC-0010: Agent Service & Conversation Management API
 
-- **Status**: Approved
+- **Status**: Implemented
 - **Author**: WillYii / Antigravity
 - **Created**: 2026-12-25
 - **Updated**: 2026-12-26
@@ -93,4 +93,4 @@ Tracked in the two split RFCs:
 
 ## 9. Implementation Notes
 
-*(Umbrella design record; concrete implementation notes will live in RFC-0017 and RFC-0018.)*
+- **Status rationale**: Marked `Implemented` now that both split child RFCs — [RFC-0017](./0017-in-process-agent-service.md) (`internal/service` + CLI reuse) and [RFC-0018](./0018-http-sse-agent-server.md) (`internal/server` + `nano-harness serve`) — are shipped and verified. See each child RFC for detailed file lists and verification notes.
